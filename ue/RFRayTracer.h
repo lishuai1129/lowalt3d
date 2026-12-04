@@ -81,7 +81,7 @@ private:
 	void  LookupEM(const FHitResult& Hit, float& OutPenDb, float& OutEps, float& OutSigma) const;
 	bool  KeyToEM(const FString& RawName, float& OutPenDb, float& OutEps, float& OutSigma) const;
 	FString HitMaterialName(const FHitResult& Hit) const;         // 命中面片的材质名(原始)
-	FString CleanClass(const FString& Raw) const;                 // 归一到 7 类之一(background/concrete/…)
+	FString CleanClass(const FString& Raw) const;                 // 提取材质类别（兼容旧类名）
 	float FreeSpaceLossDb(float DistCm) const;               // FSPL(dB)
 	float PenetrationAlong(const FVector& TX, const FVector& RX) const; // NLoS 穿透累加(dB)
 	bool  Trace(const FVector& A, const FVector& B, FHitResult& Hit) const;

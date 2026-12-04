@@ -26,12 +26,13 @@ export_gltf_ue.py 只给每个材质类一个纯色，导进 UE 是色块。本�
     --geo_transform outputs\%SCENE%_pgsr_hq\geo_transform.json ^
     --out_dir outputs\%SCENE%_pgsr_hq\ue_textured --target_faces 2000000 --tile_m 100 --tex 4096
 自检：python scripts\export_textured_ue.py --selfcheck
-输出：<out_dir>\tile_<i>_<j>\{tile.glb, basecolor.png, orm.png, material_id.png, [collision.glb]}
+输出：<out_dir>\tile_<i>_<j>\{tile.glb, basecolor.png, orm.png, material_id.png, face_cls.npy, [collision.glb]}
+      （tile.glb 只有一个材质槽；要做 RF 射线追踪，再跑 split_tiles_em.py 拆成 EM_<类> 槽 → tile_em.glb）
       <out_dir>\tiles.json（块清单、覆盖率、Cesium 锚点）
 UE 导入：Interchange 导入 tile.glb（Uniform Scale 100 或 Convert Scene Unit），全部放原点；
          开 Nanite；material_id.png 用 Nearest 采样。
 """
-import os, sys, json, argparse, time
+import os, sys, json, argparse, time, hashlib
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -135,13 +136,16 @@ def bilinear(img, u, v):
 class DepthCache:
     """每个相机一张低分辨率深度图（z 深度），用 Open3D 射线求交整网格（含块外遮挡物）。"""
 
-    def __init__(self, V, F, scale):
+    def __init__(self, V, F, scale, cache_dir=None):
         import open3d as o3d
         self.o3d = o3d
         self.scene = o3d.t.geometry.RaycastingScene()
         self.scene.add_triangles(o3d.core.Tensor(V.astype(np.float32)), o3d.core.Tensor(F.astype(np.uint32)))
         self.scale = scale
         self.cache = {}
+        self.cache_dir = cache_dir
+        if cache_dir:
+            os.makedirs(cache_dir, exist_ok=True)
 
     def get(self, cam, w, h, fx, fy):
         key = cam["img_name"]
@@ -149,6 +153,20 @@ class DepthCache:
             return self.cache[key]
         s = self.scale
         wd, hd = max(8, int(round(w * s))), max(8, int(round(h * s)))
+        disk_path = None
+        if self.cache_dir:
+            disk_key = hashlib.sha256(json.dumps([cam, w, h, fx, fy, s], sort_keys=True).encode()).hexdigest()
+            disk_path = os.path.join(self.cache_dir, disk_key + ".npy")
+            if os.path.isfile(disk_path):
+                try:
+                    saved = np.load(disk_path, allow_pickle=False)
+                    if saved.shape == (hd, wd) and saved.dtype == np.float32:
+                        self.cache[key] = (saved, wd / w, hd / h)
+                        if len(self.cache) > 64:
+                            self.cache.pop(next(iter(self.cache)))
+                        return self.cache[key]
+                except (OSError, ValueError):
+                    pass
         xs = (np.arange(wd) + 0.5) / wd * w; ys = (np.arange(hd) + 0.5) / hd * h
         X, Y = np.meshgrid(xs, ys)
         d_cam = np.stack([(X - w / 2) / fx, (Y - h / 2) / fy, np.ones_like(X)], -1).reshape(-1, 3)
@@ -156,6 +174,10 @@ class DepthCache:
         d_w = d_cam @ R.T                                  # |z_cam|=1 → t_hit 就是 z 深度
         rays = np.concatenate([np.broadcast_to(C, d_w.shape), d_w], 1).astype(np.float32)
         t = self.scene.cast_rays(self.o3d.core.Tensor(rays))["t_hit"].numpy().reshape(hd, wd)
+        if disk_path:
+            with open(disk_path + ".tmp", "wb") as fp:
+                np.save(fp, t, allow_pickle=False)
+            os.replace(disk_path + ".tmp", disk_path)
         self.cache[key] = (t, wd / w, hd / h)
         if len(self.cache) > 64:                          # 简单限内存
             self.cache.pop(next(iter(self.cache)))
@@ -219,6 +241,88 @@ def bake_tile(P, Nrm, cams, img_index, depth, args, bbox):
     return rgb, cov, used
 
 
+def bake_tile_cuda(P, Nrm, cams, img_index, depth, args, bbox):
+    """与 CPU 烘焙相同的投影/遮挡/双线性/权重公式；双精度计算，显卡上累计。"""
+    import torch
+    if not torch.cuda.is_available():
+        raise RuntimeError("--bake_device cuda 需要当前环境的 PyTorch 支持 CUDA")
+    device = torch.device("cuda")
+    with torch.inference_mode():
+        points = torch.as_tensor(P, dtype=torch.float64, device=device)
+        normals = torch.as_tensor(Nrm, dtype=torch.float64, device=device)
+        n = len(P)
+        acc = torch.zeros((n, 3), dtype=torch.float64, device=device)
+        wsum = torch.zeros(n, dtype=torch.float64, device=device)
+        corners = np.array([[x, y, z] for x in bbox[:, 0] for y in bbox[:, 1] for z in bbox[:, 2]])
+        used = 0
+        for cam in cams:
+            path = img_index.get(cam["img_name"])
+            if path is None:
+                continue
+            R = np.asarray(cam["rotation"], np.float64)
+            C = np.asarray(cam["position"], np.float64)
+            W0, H0 = cam["width"], cam["height"]
+            cc = (corners - C) @ R
+            if (cc[:, 2] > 1e-6).all():
+                uu = cam["fx"] * cc[:, 0] / cc[:, 2] + W0 / 2
+                vv = cam["fy"] * cc[:, 1] / cc[:, 2] + H0 / 2
+                if uu.max() < 0 or uu.min() > W0 or vv.max() < 0 or vv.min() > H0:
+                    continue
+            elif (cc[:, 2] <= 1e-6).all():
+                continue
+            img = imread_any(path)
+            h, w = img.shape[:2]
+            fx, fy = cam["fx"] * w / W0, cam["fy"] * h / H0
+            center = torch.as_tensor(C, dtype=torch.float64, device=device)
+            rotation = torch.as_tensor(R, dtype=torch.float64, device=device)
+            Xc = (points - center) @ rotation
+            z = Xc[:, 2]
+            front = z > 1e-6
+            zs = torch.where(front, z, 1.0)
+            u = fx * Xc[:, 0] / zs + w / 2
+            v = fy * Xc[:, 1] / zs + h / 2
+            ii = torch.nonzero(front & (u >= 1) & (u < w - 1) & (v >= 1) & (v < h - 1)).flatten()
+            if not len(ii):
+                continue
+            vd = center - points[ii]
+            dist = torch.linalg.vector_norm(vd, dim=1) + 1e-12
+            cos = torch.abs((normals[ii] * vd).sum(1)) / dist
+            keep = cos > args.min_cos
+            ii, cos = ii[keep], cos[keep]
+            if not len(ii):
+                continue
+            dmap, sx, sy = depth.get(cam, w, h, fx, fy)
+            du = (u[ii] * sx).to(torch.int64).clamp(0, dmap.shape[1] - 1)
+            dv = (v[ii] * sy).to(torch.int64).clamp(0, dmap.shape[0] - 1)
+            depth_gpu = torch.as_tensor(dmap, device=device)
+            vis = z[ii] <= depth_gpu[dv, du] * (1.0 + args.depth_tol)
+            ii, cos = ii[vis], cos[vis]
+            if not len(ii):
+                continue
+            uu, vv = u[ii], v[ii]
+            edge = torch.stack([uu, w - uu, vv, h - vv]).amin(0) / (args.edge_frac * min(w, h))
+            weight = (cos * (fx / z[ii]) * edge.clamp(0.05, 1.0)) ** args.blend_power
+            x0 = torch.floor(uu - 0.5).to(torch.int64)
+            y0 = torch.floor(vv - 0.5).to(torch.int64)
+            ax, ay = (uu - 0.5 - x0)[:, None], (vv - 0.5 - y0)[:, None]
+            x0, y0 = x0.clamp(0, w - 1), y0.clamp(0, h - 1)
+            x1, y1 = (x0 + 1).clamp(0, w - 1), (y0 + 1).clamp(0, h - 1)
+            image_gpu = torch.as_tensor(img, device=device)
+            color = ((image_gpu[y0, x0].to(torch.float32) * (1 - ax) + image_gpu[y0, x1].to(torch.float32) * ax) * (1 - ay)
+                     + (image_gpu[y1, x0].to(torch.float32) * (1 - ax) + image_gpu[y1, x1].to(torch.float32) * ax) * ay)
+            acc[ii] += color * weight[:, None]
+            wsum[ii] += weight
+            used += 1
+        cov = wsum > 0
+        rgb = torch.zeros((n, 3), dtype=torch.float32, device=device)
+        rgb[cov] = (acc[cov] / wsum[cov, None]).to(torch.float32)
+        result = rgb.cpu().numpy(), cov.cpu().numpy(), used
+    # 释放本块的计算缓存，把显存归还给同机的 UE 等程序。
+    del points, normals, acc, wsum, rgb, cov
+    torch.cuda.empty_cache()
+    return result
+
+
 def fill_nearest(img, mask):
     """未覆盖像素（UV 缝隙/未拍到）填最近的已覆盖像素，避免 mip 渗黑边。"""
     from scipy import ndimage
@@ -233,6 +337,20 @@ def export_tiles(V, F, face_cls_idx, cams, img_index, args, geo, class_order, ou
     import xatlas, trimesh
     from PIL import Image
     rough_t, metal_t = load_pbr(args.pbr, class_order)
+
+    # 几何、相机、影像和参数都相同才复用已完成分块，避免断点续跑串用旧贴图。
+    fingerprint = hashlib.sha256()
+    for array in (V, F, face_cls_idx):
+        fingerprint.update(np.ascontiguousarray(array).view(np.uint8))
+    settings = {k: v for k, v in vars(args).items()
+                if k not in ("resume", "check_inputs", "out_dir", "selfcheck")}
+    image_stats = [(name, os.path.abspath(path), os.path.getsize(path), os.stat(path).st_mtime_ns)
+                   for name, path in sorted(img_index.items())]
+    fingerprint.update(json.dumps(dict(settings=settings, cameras=cams, geo=geo,
+                                       classes=class_order, images=image_stats,
+                                       rough=rough_t.tolist(), metal=metal_t.tolist()),
+                                  sort_keys=True).encode("utf-8"))
+    signature = fingerprint.hexdigest()
 
     # COLMAP → ENU 米
     if geo is not None:
@@ -256,7 +374,9 @@ def export_tiles(V, F, face_cls_idx, cams, img_index, args, geo, class_order, ou
     keys = sorted(set(zip(ti.tolist(), tj.tolist())))
     log(f"分块: {len(keys)} 块（tile_m={args.tile_m}）")
 
-    depth = DepthCache(V, F, args.depth_scale)
+    depth_cache = os.path.join(out_dir, "_depth_cache", signature) if getattr(args, "resume", False) else None
+    depth = DepthCache(V, F, args.depth_scale, cache_dir=depth_cache)
+    bake = bake_tile_cuda if getattr(args, "bake_device", "cpu") == "cuda" else bake_tile
     fn = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
     fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
 
@@ -267,6 +387,27 @@ def export_tiles(V, F, face_cls_idx, cams, img_index, args, geo, class_order, ou
         fsel = np.nonzero((ti == i) & (tj == j))[0]
         if len(fsel) == 0:
             continue
+        tdir = os.path.join(out_dir, f"tile_{i:02d}_{j:02d}")
+        checkpoint = os.path.join(tdir, "tile_export.json")
+        if getattr(args, "resume", False) and os.path.isfile(checkpoint):
+            try:
+                saved = json.load(open(checkpoint, encoding="utf-8"))
+                required = ["tile.glb", "basecolor.png", "orm.png", "material_id.png", "face_cls.npy"]
+                if args.collision_ratio > 0:
+                    required.append("collision.glb")
+                complete = all(os.path.isfile(os.path.join(tdir, name)) and
+                               os.path.getsize(os.path.join(tdir, name)) > 0 for name in required)
+                labels = np.load(os.path.join(tdir, "face_cls.npy"), allow_pickle=False, mmap_mode="r")
+                complete = complete and labels.shape == (len(fsel),)
+                del labels
+                with Image.open(os.path.join(tdir, "basecolor.png")) as existing:
+                    complete = complete and existing.size == (W, H)
+                if complete and saved.get("export_signature") == signature and saved.get("faces") == len(fsel):
+                    manifest.append(saved)
+                    log(f"  块({i},{j}): 已完成且输入一致，跳过")
+                    continue
+            except (OSError, ValueError, KeyError):
+                pass
         Ft = F[fsel]
         vids, inv = np.unique(Ft, return_inverse=True)
         Fl = inv.reshape(-1, 3).astype(np.uint32)
@@ -286,7 +427,7 @@ def export_tiles(V, F, face_cls_idx, cams, img_index, args, geo, class_order, ou
         P = (Va[Fa[tri]] * bary[:, :, None]).sum(1)
         Nrm = fn[fsel[tri]]
         bbox = np.stack([Va.min(0), Va.max(0)])
-        rgb, cov, used = bake_tile(P, Nrm, cams, img_index, depth, args, bbox)
+        rgb, cov, used = bake(P, Nrm, cams, img_index, depth, args, bbox)
 
         mask = np.zeros((H, W), bool); mask[yy[cov], xx[cov]] = True
         base = np.zeros((H, W, 3), np.float32); base[yy[cov], xx[cov]] = rgb[cov]
@@ -302,13 +443,14 @@ def export_tiles(V, F, face_cls_idx, cams, img_index, args, geo, class_order, ou
         orm[..., 1] = (rough_t[cid] * 255).round().astype(np.uint8)
         orm[..., 2] = (metal_t[cid] * 255).round().astype(np.uint8)
 
-        tdir = os.path.join(out_dir, f"tile_{i:02d}_{j:02d}")
         os.makedirs(tdir, exist_ok=True)
         base_img = Image.fromarray(np.clip(base, 0, 255).astype(np.uint8))
         orm_img = Image.fromarray(orm)
         base_img.save(os.path.join(tdir, "basecolor.png"))
         orm_img.save(os.path.join(tdir, "orm.png"))
         Image.fromarray(cid).save(os.path.join(tdir, "material_id.png"))
+        # 逐面类别（面序 = tile.glb 面序），供 split_tiles_em.py 精确拆电磁材质槽
+        np.save(os.path.join(tdir, "face_cls.npy"), face_cls_idx[fsel].astype(np.uint8))
 
         uv_gl = np.column_stack([uvs[:, 0], 1.0 - uvs[:, 1]])   # trimesh 用 OpenGL 约定，导出 glTF 时再翻回
         mat = trimesh.visual.material.PBRMaterial(
@@ -329,6 +471,10 @@ def export_tiles(V, F, face_cls_idx, cams, img_index, args, geo, class_order, ou
             col = collision_mesh(V_gltf[vids], Fl.astype(np.int64), args.collision_ratio)
             col.export(os.path.join(tdir, "collision.glb"))
             entry["collision_faces"] = int(len(col.faces))
+        entry["export_signature"] = signature
+        with open(checkpoint + ".tmp", "w", encoding="utf-8") as fp:
+            json.dump(entry, fp, ensure_ascii=False, indent=2)
+        os.replace(checkpoint + ".tmp", checkpoint)
         manifest.append(entry)
         log(f"  块({i},{j}): {len(fsel)} 面, 纹素 {len(tri)}, 覆盖 {entry['coverage']*100:.1f}%, "
             f"视角 {used}, {time.time()-t0:.1f}s")
@@ -339,6 +485,12 @@ def export_tiles(V, F, face_cls_idx, cams, img_index, args, geo, class_order, ou
         cesium_anchor=(dict(zip(["latitude", "longitude", "height"], enu_to_geodetic(*Cg, ref)))
                        if ref else None),
         tex=W, class_order=class_order,
+        source_inputs={k: getattr(args, k, None) for k in
+                       ("mesh", "materials", "cameras", "images", "geo_transform", "pbr", "classes")},
+        export_options={k: getattr(args, k, None) for k in
+                        ("target_faces", "tile_m", "tex", "padding", "depth_scale", "depth_tol",
+                         "min_cos", "edge_frac", "blend_power", "collision_ratio")},
+        camera_count=len(cams), image_count=len(img_index), export_signature=signature,
         pbr_table={c: dict(roughness=float(rough_t[k]), metallic=float(metal_t[k]))
                    for k, c in enumerate(class_order)},
         tiles=manifest)
@@ -362,11 +514,18 @@ def load_mesh_and_classes(args, class_order, log=print):
     from scipy.spatial import cKDTree
     mesh = o3d.io.read_triangle_mesh(args.mesh)
     V = np.asarray(mesh.vertices, np.float64); F = np.asarray(mesh.triangles, np.int64)
+    if not len(V) or not len(F):
+        raise ValueError(f"无法读取有效三角网格，请检查文件路径和格式: {args.mesh}")
     log(f"原始网格: {len(F)} 面 / {len(V)} 顶点")
     cls2idx = {c: k for k, c in enumerate(class_order)}
     if args.materials:
-        rec = np.genfromtxt(args.materials, delimiter=",", names=True, dtype=None, encoding="utf-8")
-        names = np.atleast_1d(np.asarray(rec["material_name"]).astype(str))
+        import csv
+        with open(args.materials, encoding="utf-8-sig", newline="") as fp:
+            header = next(csv.reader(fp))
+        # 数百万面只需要类别列，不解析其余浮点列，降低内存峰值和 CSV 读取耗时。
+        column = header.index("material_name")
+        names = np.loadtxt(args.materials, delimiter=",", skiprows=1, usecols=(column,),
+                           dtype=str, encoding="utf-8", ndmin=1)
         assert len(names) == len(F), f"face 数不一致: csv {len(names)} vs mesh {len(F)}"
         dflt = cls2idx.get("concrete", 0)
         fcls = np.array([cls2idx.get(nm, dflt) for nm in names], np.uint8)
@@ -402,22 +561,51 @@ def main(argv=None):
     ap.add_argument("--pbr", default=os.path.join(ROOT, "configs", "visual_pbr.yaml"))
     ap.add_argument("--classes", default=os.path.join(ROOT, "configs", "classes.txt"))
     ap.add_argument("--selfcheck", action="store_true")
+    ap.add_argument("--check_inputs", action="store_true", help="仅检查路径、相机和照片对应，不加载大网格或导出")
+    ap.add_argument("--resume", action="store_true", help="输入和参数一致时跳过已完整导出的分块")
+    ap.add_argument("--bake_device", choices=("cpu", "cuda"), default="cpu", help="照片投影计算设备；cuda使用PyTorch双精度加速")
     args = ap.parse_args(argv)
     if args.selfcheck:
-        return selfcheck()
+        return selfcheck(args.bake_device)
     for k in ("mesh", "cameras", "images", "out_dir"):
-        assert getattr(args, k), f"缺少 --{k}"
+        if not getattr(args, k):
+            ap.error(f"缺少 --{k}")
+
+    missing = []
+    for k in ("mesh", "materials", "cameras", "images", "geo_transform", "out_dir", "pbr", "classes"):
+        value = getattr(args, k, None)
+        if value:
+            value = os.path.abspath(os.path.expanduser(value))
+            setattr(args, k, value)
+        if k in ("mesh", "materials", "cameras", "geo_transform") and value and not os.path.isfile(value):
+            missing.append(f"--{k}: 文件不存在 {value}")
+    if not os.path.isdir(args.images):
+        missing.append(f"--images: 目录不存在 {args.images}")
+    if os.path.isfile(args.out_dir):
+        missing.append(f"--out_dir: 已被普通文件占用 {args.out_dir}")
+    if missing:
+        ap.error("输入路径检查失败：\n  " + "\n  ".join(missing))
 
     class_order = list(_DEFAULT_CLASS_ORDER)
     if args.classes and os.path.isfile(args.classes):
         file_order = [l.strip() for l in open(args.classes, encoding="utf-8") if l.strip()]
         assert file_order == class_order, f"classes.txt {file_order} 与 material_common {class_order} 不一致"
-    V, F, fcls = load_mesh_and_classes(args, class_order)
     cams = json.load(open(args.cameras, encoding="utf-8"))
+    if not isinstance(cams, list) or not cams:
+        ap.error("cameras.json 应为非空相机列表")
     img_index = index_images(args.images)
     miss = sum(c["img_name"] not in img_index for c in cams)
     print(f"相机 {len(cams)}，影像 {len(img_index)}，缺图 {miss}")
-    assert miss < len(cams), "cameras.json 的 img_name 在 --images 里一张都找不到"
+    if miss == len(cams):
+        ap.error("cameras.json 的 img_name 在 --images 中一张都找不到，请检查场景和照片路径")
+    if args.check_inputs:
+        if miss:
+            ap.error(f"输入预检查发现缺少 {miss} 张照片，请先恢复完整照片目录")
+        print("[检查通过] 输入路径有效；未加载网格，未创建输出。")
+        for k in ("mesh", "materials", "cameras", "images", "geo_transform", "out_dir"):
+            print(f"  {k}: {getattr(args, k)}")
+        return 0
+    V, F, fcls = load_mesh_and_classes(args, class_order)
     geo = json.load(open(args.geo_transform, encoding="utf-8")) if args.geo_transform else None
     if geo is None:
         print("[注意] 无 geo_transform：分块边长按 --scale 换算，且无 Cesium 锚点")
@@ -429,7 +617,7 @@ def main(argv=None):
 
 
 # ----------------------------------------------------------------------------- 自检
-def selfcheck():
+def selfcheck(bake_device="cpu"):
     """合成场景：地面 + 一栋楼，颜色是世界坐标的平滑函数 f(P)；用射线渲染出相机影像，
     再走完整导出流程，检查 ① 烘焙颜色 ≈ f(P) ② 楼后被遮挡处不串色 ③ glb 往返 uv/贴图一致。"""
     import tempfile, open3d as o3d, trimesh
@@ -483,7 +671,7 @@ def selfcheck():
     out = os.path.join(td, "out")
     rc = main(["--mesh", mesh_path, "--materials", os.path.join(td, "fm.csv"), "--cameras", cam_path,
                "--images", imgdir, "--out_dir", out, "--target_faces", "0", "--tile_m", "10",
-               "--tex", "512", "--scale", "1.0"])
+               "--tex", "512", "--scale", "1.0", "--bake_device", bake_device])
     assert rc == 0
     meta = json.load(open(os.path.join(out, "tiles.json"), encoding="utf-8"))
     # 20 m 场景 / 10 m 块 → 4 个主块；x 或 y 恰在 +10 的侧面会落进第 3 行/列的边缘块

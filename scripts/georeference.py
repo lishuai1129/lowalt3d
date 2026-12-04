@@ -77,9 +77,8 @@ def main():
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
-    # COLMAP 相机位置
+    # 相机表可以保留图像相对路径，后续按文件名匹配 GPS 原图。
     cams = json.load(open(args.cameras, encoding="utf-8"))
-    cam_pos = {c["img_name"]: np.array(c["position"], float) for c in cams}
 
     # 逐图 GPS
     _seen, imgs = set(), []
@@ -93,19 +92,23 @@ def main():
     for p in imgs:
         g = get_gps(p)
         if g:
-            gps[os.path.splitext(os.path.basename(p))[0]] = g
+            gps[os.path.splitext(os.path.basename(p))[0].casefold()] = g
     print(f"读到 GPS 的图: {len(gps)}/{len(imgs)}")
     if len(gps) < 3:
         print("[失败] 带 GPS 的图 < 3，无法配准。请确认原图含 GPS EXIF（或用 GCP 手动配准）。")
         sys.exit(1)
 
     # 匹配 COLMAP 位置 <-> GPS
+    cam_pos = {}
+    for camera in cams:
+        name = os.path.basename(camera["img_name"].replace("\\", "/"))
+        stem = os.path.splitext(name)[0].casefold()
+        if stem not in gps:
+            continue
+        if stem in cam_pos:
+            raise ValueError(f"多个相机匹配到同一张 GPS 原图：{name}")
+        cam_pos[stem] = np.array(camera["position"], float)
     names = [n for n in gps if n in cam_pos]
-    if len(names) < 3:
-        # cameras.json 的 img_name 可能带扩展名，做个宽松匹配
-        stem2cam = {os.path.splitext(k)[0]: v for k, v in cam_pos.items()}
-        names = [n for n in gps if n in stem2cam]
-        cam_pos = stem2cam
     assert len(names) >= 3, f"匹配到的 图 <-> 相机 < 3 (gps {len(gps)}, cam {len(cam_pos)})"
     print(f"匹配到 {len(names)} 对")
 

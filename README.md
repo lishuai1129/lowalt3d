@@ -202,6 +202,7 @@ python scripts\export_textured_ue.py --mesh outputs\%SCENE%_pgsr_hq\mesh\tsdf_fu
 | **材质：3D 学习与裁决** | |
 | `train_gaussian_material.py` | 可微材质向量嵌入高斯（类别平衡+Focal、平滑、几何门、`L_cons`） |
 | `gaussian_to_mesh_material.py` | 高斯材质 → 网格面片（不透明度×距离×法向 加权 kNN 投票） |
+| `project_mesh_materials.py` | 去畸变图像的类别掩码 → 网格面片（按相机射线首命中投票） |
 | `smooth_face_materials.py` | **几何门（体素多数）+ 众数滤波 + 碎块过滤**，清椒盐/伪金属 |
 | `label_windows_geom.py` | **凹坑判窗**：竖直立面上回退的面 → glass（纯几何，补回真窗） |
 | **仿真与导出** | |
@@ -210,6 +211,8 @@ python scripts\export_textured_ue.py --mesh outputs\%SCENE%_pgsr_hq\mesh\tsdf_fu
 | `export_dae.py` | 导出 Wireless InSite `.city`/`.dae` + 材质表 |
 | `export_gltf_ue.py` | 导出 Cesium/UE `.glb` + 材质槽 + 地理锚点 |
 | `export_textured_ue.py` | 导出**带照片纹理 + PBR** 的分块 `.glb` + 碰撞网格（UE 视觉展示） |
+| `split_tiles_em.py` | 带照片纹理的分块按电磁类别拆材质，支持合并完整场景 GLB |
+| `relabel_tiles.py` | 将清洗后的材质标签更新到既有纹理分块，复用照片贴图 |
 | `compare_engines.py` | Python ↔ UE 覆盖结果对比（RMSE/相关系数） |
 | `material_common.py` | 共用：类别表 / P.2040 电磁参数 / 调色板（**唯一真源**） |
 
@@ -255,3 +258,29 @@ python scripts\export_textured_ue.py --mesh outputs\%SCENE%_pgsr_hq\mesh\tsdf_fu
 Open3D、pycollada、[Grounding DINO](https://github.com/IDEA-Research/GroundingDINO)、
 [SAM](https://github.com/facebookresearch/segment-anything) 以及无人机数据集
 [UrbanScene3D](https://github.com/Linxius/UrbanScene3D)。电磁参数取自 ITU-R P.2040 建议书。
+
+### 苹果 DMS 原始材质接入
+
+`DMS` 负责二维材质识别，不替代 `COLMAP + PGSR` 的几何重建。该分支新增一条独立、可续跑的接入路线：
+
+原图副本 → COLMAP（完整位姿/去畸变）→ DMS 重叠切块识别 → PGSR → TSDF 网格 → 展示网格简化 → DMS 多视角面片投票 → 照片纹理/PBR → 原始 DMS 材质槽 GLB。
+
+下例是 DJI_001 的显存受限交付配置：从已有 7000 步优化器断点继续到 15000 步，训练照片约 600px 长边，上限 300 万高斯、多视角采样 32768；照片贴图仍使用 2400px 去畸变照片。网格融合使用约 0.286 米体素，并截断超过 10 个 COLMAP 原始单位的远景深度，以控制内存。新场景默认 30000 步、分辨率因子 2、PGSR 默认点数上限。受限配置可能损失细小几何，不能将融合体素大小当作重建精度。
+
+```powershell
+& 'D:\condaenvs\emmap\python.exe' 'E:\rebuiuld3d\lowalt3d\scripts\run_dms_reconstruction.py' `
+  --source 'E:\rebuiuld3d\lowalt3d\data\DJI_001' `
+  --scene 'E:\rebuiuld3d\lowalt3d\data\DJI_001_dms_20261123' `
+  --out-dir 'E:\rebuiuld3d\lowalt3d\outputs\DJI_001_dms_20261123' `
+  --iterations 15000 --resolution 4 --max-points 3000000 --multi-view-samples 32768 `
+  --voxel-m 0.28535761521843344 --max-depth 10
+```
+
+- 原图、COLMAP 工作目录、模型输出必须分离；不覆盖原图，不改变现有六类电磁契约。
+- `dms/raw_masks/` 保存苹果原始 taxonomy ID，**不是**模型的 0–45 通道 ID；`dms/masks_six/` 是保守六类映射，255 表示无法可靠对应。paint/brick/stone 不强制变成 concrete。
+- `material_dms/face_materials.csv` 是原始 DMS 类别表，含视角支持数和投票一致率；**不含电磁参数，不应直接送入现有 P.2040 仿真器**。DMS 没有测量粗糙度、金属度或介电常数。
+- `model/scene_dms_textured.glb` 保留照片纹理和 `DMS_<原始类别>` 材质槽；`DMS_none` 表示未观察或多视角不一致，不等于空气。`model/scene_collision.glb` 是碰撞简化模型。
+- 每个相机对每个面片最多一票；原始 sky 类不作为实体网格材质证据。视角一致率不是模型置信度或分类准确率。
+- 各阶段日志在输出的 `logs/`，状态为 `reconstruction.json`。同参数重跑会跳过已完成阶段；PGSR 中断后使用优化器 checkpoint 续跑。不要同时运行两个写同一输出目录的任务。
+- 接入检查：`python scripts/infer_dms.py --selfcheck`；`python scripts/check_dms_pipeline.py --out-dir outputs/dms_integration_check`。合成测试不代表真实航拍准确率。
+- DMS 数据集为 CC-BY-NC 4.0；预训练模型/示例代码按苹果仓库 LICENSE 使用。此路线只下载预训练模型，没有下载完整训练数据集。

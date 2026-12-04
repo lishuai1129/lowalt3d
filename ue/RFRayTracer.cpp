@@ -26,7 +26,7 @@ bool ARFRayTracer::Trace(const FVector& A, const FVector& B, FHitResult& Hit) co
 {
 	FCollisionQueryParams P(FName(TEXT("RFTrace")), bTraceComplex);
 	P.bReturnPhysicalMaterial = true;
-	P.bReturnFaceIndex = true;                 // 需 Project Settings: Support UV From Hit Results
+	P.bReturnFaceIndex = true;                 // 请求逐三角命中的面索引，用于查材质槽
 	P.AddIgnoredActor(this);
 
 	// 自动跳过 UE Landscape 地形（模板自带、非我们的电磁材质；删不掉也没关系）
@@ -59,7 +59,7 @@ bool ARFRayTracer::KeyToEM(const FString& RawName, float& Pen, float& Eps, float
 	// 先查 DataTable（行名如 EM_concrete）
 	if (MaterialTable)
 	{
-		static const TCHAR* Rows[] = { TEXT("EM_background"), TEXT("EM_vegetation"), TEXT("EM_ground_road"),
+		static const TCHAR* Rows[] = { TEXT("EM_background"), TEXT("EM_vegetation"), TEXT("EM_asphalt"), TEXT("EM_ground_road"),
 									   TEXT("EM_concrete"), TEXT("EM_roof"), TEXT("EM_glass"), TEXT("EM_metal") };
 		for (const TCHAR* R : Rows)
 		{
@@ -109,11 +109,11 @@ FString ARFRayTracer::HitMaterialName(const FHitResult& Hit) const
 	return Key;
 }
 
-// 归一到 7 类之一
+// 提取材质类别；兼容旧版 ground_road / roof 命名
 FString ARFRayTracer::CleanClass(const FString& Raw) const
 {
 	const FString N = Raw.ToLower();
-	static const TCHAR* Keys[] = { TEXT("background"), TEXT("vegetation"), TEXT("ground_road"),
+	static const TCHAR* Keys[] = { TEXT("background"), TEXT("vegetation"), TEXT("asphalt"), TEXT("ground_road"),
 								   TEXT("concrete"), TEXT("roof"), TEXT("glass"), TEXT("metal") };
 	for (const TCHAR* K : Keys) if (N.Contains(K)) return FString(K);
 	if (N.Contains(TEXT("road")) || N.Contains(TEXT("ground"))) return TEXT("ground_road");

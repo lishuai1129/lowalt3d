@@ -15,7 +15,7 @@ autolabel.py  ·  方向A：用预训练 SegFormer(ADE20K) 自动预标注 → �
 然后复核 masks_auto_color\，满意就：
   python scripts\assign_material.py ... --masks_dir data\scene01\material\masks_auto
 """
-import os, sys, glob, argparse
+import os, sys, argparse
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -74,8 +74,9 @@ def main():
     if args.color:
         os.makedirs(args.out + "_color", exist_ok=True)
 
-    imgs = sorted(sum([glob.glob(os.path.join(args.images, e))
-                       for e in ("*.JPG", "*.jpg", "*.png", "*.PNG")], []))
+    with os.scandir(args.images) as entries:
+        imgs = sorted(entry.path for entry in entries if entry.is_file()
+                      and os.path.splitext(entry.name)[1].lower() in {".jpg", ".png"})
     print(f"自动预标注 {len(imgs)} 张 ...")
     for k, ip in enumerate(imgs):
         im0 = cv2.cvtColor(cv2.imread(ip), cv2.COLOR_BGR2RGB); H, W = im0.shape[:2]
