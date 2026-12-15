@@ -1,0 +1,80 @@
+import cv2
+import numpy as np
+from .base import cams, src, write_pic
+from functools import lru_cache
+for c in cams:c['q']=c['p'];c['rot']=c['r']
+# Relative camera pixel scale from original JPEG headers, including high-resolution sources.
+from PIL import Image
+for c in cams:
+ with Image.open(src/c['filename']) as im:c['res']=c['K'][0]*im.width/c['native'][2]
+def views(axis,s,a,b,l,t,d):
+ xs,ys=np.meshgrid(np.linspace(a,b,8),np.linspace(l,t,6));p=np.stack([xs,ys,np.full_like(xs,d*s)],axis=-1)
+ p=p[:,:,[2,1,0] if axis==0 else [0,2,1] if axis==1 else [0,1,2]].reshape(-1,3)
+ mid=p.mean(0);results=[]
+ for c in cams:
+  delta=c['q']-mid;ds=np.linalg.norm(delta);cs=s*delta[axis]/ds
+  if cs<.22:continue
+  zz=(p-c['q'])@c['rot'];uv=zz[:,:2]*c['K']/np.maximum(zz[:,2:],.01)/c['o']
+  fraction=np.mean((np.max(abs(uv),axis=1)<.985)&(zz[:,2]>0))
+  if fraction<.15:continue
+  score=cs**2.3*(c['res']/ds)**.69*fraction**3.1*np.exp(-.22*np.linalg.norm(uv.mean(0)))
+  results.append((score,c['i'],cs,c['res']/ds,fraction,(delta[2-axis] if axis!=1 else delta[0])/ds))
+ results.sort(reverse=True);return results
+@lru_cache(4)
+def full(i):return cv2.imdecode(np.fromfile(src/cams[i]['filename'],np.uint8),1)
+def sample(i,pts):
+ c=cams[i];k=c['native'];im=full(i)
+ p=(pts-c['q'])@c['rot']
+ u=p[...,0]/p[...,2];v=p[...,1]/p[...,2]
+ a,b,d,e=k[8:];r=u*u+v*v;f=1+(a+b*r)*r
+ px=(k[4]*(u*f+2*d*u*v+e*(r+2*u*u))+k[6])*im.shape[1]/k[2]-.5
+ py=(k[5]*(v*f+d*(r+2*v*v)+2*e*u*v)+k[7])*im.shape[0]/k[3]-.5
+ return cv2.remap(im,px.astype('f'),py.astype('f'),cv2.INTER_LINEAR)
+def ortho(i,axis,s,a,b,l,t,d,w,h):
+ buf=np.zeros((h,w,3),np.uint8)
+ for offset in range(0,h,140):
+  j,k=np.mgrid[offset:min(h,offset+140),:w]
+  x=(a+(k+.5)/w*(b-a));y=t-(j+.5)/h*(t-l)
+  z=np.broadcast_to(s*d,x.shape) if np.isscalar(d) else s*d[offset:offset+len(j)]
+  xyz=np.stack([(x,y,z),(x,z,y),(z,y,x)][{2:0,1:1,0:2}[axis]],-1)
+  buf[offset:offset+len(j)]=sample(i,xyz)
+ return buf
+def choose(axis,s,a,b,l,t,d,number):
+ vs=views(axis,s,a,b,l,t,d)
+ result=[]
+ for x in vs:
+  if x[0]<vs[0][0]*.2:break
+  if any(abs(v[-1]-x[-1])<.073 for v in result):continue
+  result.append(x)
+  if len(result)>=number:break
+ return result
+def bake(name,axis,s,l,r,b,t,d,grid=None,maxres=108,*,work):
+ vs=choose(axis,s,l,r,b,t,d,6 if grid else 2)
+ if not vs:return None
+ res=min(maxres,3920/max(r-l,t-b),max(28,vs[0][3]*vs[0][2]))
+ w=round((r-l)*res);h=round((t-b)*res)
+ agg=np.zeros((h,w,3),np.float32);total=np.zeros((h,w,1),'f')
+ xs=l+(np.arange(w)+.5)*(r-l)/w
+ for j,(score,i,cs,meter,frac,k) in enumerate(vs):
+  if j>0 and not grid and total.min()>.001:break
+  im=ortho(i,axis,s,l,r,b,t,d,w,h)
+  wt=np.ones(w)
+  if grid:
+   fins=np.array(grid['x']); q=cams[i]['q'];slope=(q[2-axis]-xs)/(s*q[axis]-d)
+   for depth in np.linspace(grid['z'],grid['inner'],4):
+    loc=xs+slope*(depth-d)
+    sep=np.min(abs(loc[:,None]-fins),axis=1)
+    wt=np.minimum(wt,np.clip((sep-.77*grid['width'])/(grid['width']+.015),.002,1))
+   wt*=np.exp(-4*slope*slope)
+  mult=(score/vs[0][0])*(1 if j==0 else .28 if grid else .008)
+  wt=((wt[None,:,None]*mult)*(im.max(2,keepdims=True)>0)).astype('f')
+  agg+=im*wt;total+=wt
+ im=np.clip(agg/np.maximum(1e-9,total),0,255).astype('uint8')
+ coverage=float((total>0).mean())
+ if coverage<.99:
+  # side textures with missing data are not projected on an unseen wall
+  pass
+ im=cv2.addWeighted(im,1.44,cv2.GaussianBlur(im,(0,0),1.4),-.44,0)
+ write_pic(work,name,im,4000);write_pic(work,'s_'+name,im,440)
+ print(name,im.shape,[c[1] for c in vs],round(coverage,3))
+ return dict(name=name,rect=[l,r,b,t],z=d,axis=axis,s=s,w=w,h=h,views=[int(v[1]) for v in vs],coverage=coverage)

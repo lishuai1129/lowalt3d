@@ -1,0 +1,50 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,"><title>DJI_01 · 楼群精细重建</title><script type="importmap">__MAP__</script><style>
+*{box-sizing:border-box}body{margin:0;overflow:hidden;height:100dvh;background:linear-gradient(#bfd1e1,#eef3f5 62%,#dfe8eb);color:#15303c;font:14px "Microsoft YaHei",sans-serif}canvas{display:block}header,nav,footer{position:fixed;display:flex;align-items:center;gap:6px;z-index:2;flex-wrap:wrap}header{left:18px;top:16px;padding:10px 14px;border-left:4px solid #136963;background:#ffffffec;border-radius:5px}b{font-size:16px;margin-right:10px}small{font-size:12px}nav{right:16px;top:16px}footer{bottom:20px;left:50%;width:max-content;max-width:96%;transform:translateX(-50%);justify-content:center}
+button{color:#132f40;border:0;box-shadow:0 2px 8px #1527341f;border-radius:7px;font:inherit;padding:10px 14px;background:#fffffff2;cursor:pointer}button:hover{background:#dcf7f1}button.on{color:white;background:#13635d}#msg{position:fixed;inset:46% auto auto 50%;transform:translateX(-50%);background:white;padding:18px;border-radius:10px;text-align:center}#msg[hidden],.clean header,.clean nav,.clean footer{display:none}#pick{display:none}
+@media(max-width:900px){nav{top:66px;left:12px;right:auto}header{top:10px;left:12px}button{font-size:12px;padding:7px 10px}footer{bottom:10px}}
+</style><body>
+<header><b>DJI_01　楼群精细重建</b><small id="stat">主楼、两翼与连廊</small></header>
+<nav><button id="outer">显示外围</button><button id="green">隐藏植被</button><button id="fins">隐藏格栅</button><button id="fill">隐藏补面</button><button id="color">材质分区</button><button id="white">白模</button></nav>
+<footer><button data-i="0">全景</button><button data-i="1">总平面</button><button data-i="2">通鼎正面</button><button data-i="3">左翼</button><button data-i="4">右翼</button><button data-i="5">道路</button><button data-i="6">林荫广场</button><button data-i="7">后立面</button><button data-i="9">连廊近景</button><button data-i="10">左翼背面</button><button data-i="11">右翼背面</button><button data-i="12">屋顶</button><button data-i="13">礼堂侧</button><button data-i="14">球场侧</button></footer>
+<div id="msg">加载模型…</div><input id="pick" type="file" accept=".glb">
+<script type="module">
+import * as T from 'three';import {OrbitControls} from 'three/addons/controls/OrbitControls.js';import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+const $=id=>document.getElementById(id);
+try {
+const scene=new T.Scene(),cam=new T.PerspectiveCamera(40,innerWidth/innerHeight,.17,1800),ren=new T.WebGLRenderer({antialias:true,alpha:true,preserveDrawingBuffer:true});
+ren.setPixelRatio(Math.min(1.65,devicePixelRatio));ren.setSize(innerWidth,innerHeight);document.body.appendChild(ren.domElement);
+const controls=new OrbitControls(cam,ren.domElement);controls.minDistance=1;controls.maxDistance=940;
+const key=new T.DirectionalLight(0xfff9ec,1.5);key.position.set(54,96,57);key.target.position.set(5,-4,-27);key.castShadow=true;key.shadow.mapSize.set(4096,4096);
+Object.assign(key.shadow.camera,{left:-135,right:135,top:110,bottom:-110,near:1,far:340});key.shadow.bias=-.00012;key.shadow.normalBias=.052;ren.shadowMap.enabled=true;ren.shadowMap.type=T.PCFSoftShadowMap;ren.shadowMap.autoUpdate=false;
+let fill=new T.DirectionalLight(0xe9f3ff,.86);fill.position.set(-48,21,-67);
+scene.add(key,key.target,fill,new T.HemisphereLight(0xf5f9ff,0xe7e2dc,2.24));
+const poses=[[[35,60,173],[6,-2,-28]],[[-13,305,-29],[-13,-10,-30]],[[24,14,52],[2,0,-5]],[[-81,12,39],[-55,1,-16]],[[96,12,52],[71,1.5,-16]],[[47,1,21],[1,-14,13]],[[13,28,-58],[39,-12,-72]],[[-14,44,-212],[7,-1,-38]],[[63,440,415],[0,0,-15]],[[-15,14,-125],[-27,0,-47]],[[-64,12,-101],[-55.5,0,-40]],[[94,14,-103],[74,1,-38]],[[4,210,-13],[4,0,-27]],[[-173,30,9],[-96,-6,-35]],[[163,27,10],[102,-3,-42]]];
+let index=0,patch=true,fol=true,fins=true,mode=0,outer=false,dirty=true,obj,hasOuter=false;
+const colors={concrete:0xbfc3c7,glass:0x2992d0,vegetation:0x46996d,metal:0xe69a55,asphalt:0x535b66,ground:0xc0a283,unknown:0x928aa2};
+const flat=col=>new T.MeshStandardMaterial({color:col,side:T.DoubleSide,roughness:.83});const clay=flat(0xdddfe0);
+const mats=Object.fromEntries(Object.entries(colors).map(([k,v])=>[k,flat(v)]));function layout(){
+ $('fill').textContent=patch?'隐藏补面':'显示补面';$('green').textContent=fol?'隐藏植被':'显示植被';$('fins').textContent=fins?'隐藏格栅':'显示格栅';$('outer').textContent=outer?'收起外围':'显示外围';$('outer').style.display=hasOuter?'':'none';
+ for(const [id,on] of [['outer',outer],['fill',!patch],['green',!fol],['fins',!fins],['white',mode===1],['color',mode===2]])$(id).classList.toggle('on',on);
+ if(obj)obj.traverse(v=>{if(!v.isMesh)return;v.visible=(!v.synthetic||patch)&&(!v.outer||outer)&&(!v.isFin||fins)&&(v.cls!=='vegetation'||fol);v.material=mode===1?clay:mode===2?mats[v.cls]||mats.unknown:v.live;});
+ ren.shadowMap.needsUpdate=true;dirty=true}
+function pose(i,p=null){index=i;const [x,y]=p||poses[i];controls.target.fromArray(y);cam.position.fromArray(x).sub(controls.target).multiplyScalar(Math.max(1,1.44/cam.aspect)).add(controls.target);controls.update();
+document.querySelectorAll('[data-i]').forEach(v=>v.classList.toggle('on',+v.dataset.i===index));dirty=true}
+async function openFile(data){
+ const loader=new GLTFLoader();
+ const glb=typeof data==='string'?await loader.loadAsync(data,e=>{if(e.total)$('msg').textContent='读取场景　'+Math.round(100*e.loaded/e.total)+' %'}):await loader.parseAsync(data,'');
+ obj=glb.scene;scene.add(obj);obj.traverse(v=>{if(!v.isMesh)return;let name=v.name+' '+v.parent.name;v.live=v.material;v.cls=v.material.name.split('_')[1];v.synthetic=name.endsWith('__infill')||name.includes('Inferred_')||name.includes('Ground_inferred')||name.includes('Canopy_');v.isFin=name.includes('__screen');v.outer=name.includes('Outer_');if(v.outer)hasOuter=true;
+ v.castShadow=!v.outer;v.receiveShadow=true;if(v.material.map)v.material.map.anisotropy=6;});
+ $('msg').hidden=true;layout();pose(0);window.ready=true;ren.render(scene,cam)}
+$('fill').onclick=()=>{patch=!patch;layout()};$('green').onclick=()=>{fol=!fol;layout()};$('fins').onclick=()=>{fins=!fins;layout()};$('outer').onclick=()=>{outer=!outer;layout();pose(outer?8:0)};
+$('white').onclick=()=>{mode=mode===1?0:1;layout()};$('color').onclick=()=>{mode=mode===2?0:2;layout()};
+document.querySelectorAll('[data-i]').forEach(b=>b.onclick=()=>{outer=false;layout();pose(+b.dataset.i)});
+controls.addEventListener('change',()=>dirty=true);
+window.onresize=()=>{ren.setSize(innerWidth,innerHeight);cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();dirty=true};
+window.onkeydown=e=>{if(e.key==='h')document.body.classList.toggle('clean')};
+window.setPose=(n,p)=>{document.body.classList.add('clean');outer=n===8;mode=0;fol=fins=true;layout();pose(n,p);ren.render(scene,cam)};
+function tick(){if(dirty){ren.render(scene,cam);dirty=false}requestAnimationFrame(tick)}tick();
+if(location.protocol==='file:'){$('msg').innerHTML='<button id="select">从本机打开 DJI_01 的 GLB 模型</button>';$('select').onclick=()=>$('pick').click();$('pick').onchange=async()=>{const f=$('pick').files[0];if(f){$('msg').textContent='载入 '+f.name;await openFile(await f.arrayBuffer())}}}
+else await openFile(new URLSearchParams(location.search).has('main')?'/DJI_01_Campus.glb':'/DJI_01_Full.glb');
+}catch(e){console.error(e);$('msg').textContent=e.message;window.failed=true}
+</script></body></html>

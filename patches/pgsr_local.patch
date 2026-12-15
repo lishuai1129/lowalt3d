@@ -1,3 +1,364 @@
+diff --git a/arguments/__init__.py b/arguments/__init__.py
+index 8cd77f1..295ced4 100644
+--- a/arguments/__init__.py
++++ b/arguments/__init__.py
+@@ -116,6 +116,20 @@ class OptimizationParams(ParamGroup):
+         self.max_all_points = 6000_000
+         self.exposure_compensation = False
+         self.random_background = False
++
++        # 语义与几何先验正则（默认全部关闭，权重为 0，与原版 PGSR 保持完全兼容）
++        self.normal_prior_dir = ""
++        self.dms_mask_dir = ""
++        self.dms_taxonomy_path = ""
++        self.dms_mask_mode = "auto"
++        self.geo_transform_path = ""
++        self.prior_weight_from_iter = 7000
++        self.mono_normal_weight = 0.0
++        self.gravity_ortho_weight = 0.0
++        self.gravity_angle_thresh = 15.0
++        self.normal_tv_weight = 0.0
++        self.glass_ncc_scale = 0.2
++        self.glass_prior_boost = 2.0
+         super().__init__(parser, "Optimization Parameters")
+ 
+ def get_combined_args(parser : ArgumentParser):
+diff --git a/render.py b/render.py
+index 7e2a876..2e66750 100644
+--- a/render.py
++++ b/render.py
+@@ -25,8 +25,127 @@ import numpy as np
+ import cv2
+ import open3d as o3d
+ from scene.app_model import AppModel
++from utils.geo_priors import GeoPriorProvider
+ import copy
+ from collections import deque
++import torch.nn.functional as F
++
++
++def compute_tsdf_align_rotation(geo_transform_path, gaussians):
++    """基于 geo_transform.json（重力轴）+ 高斯竖直立面主方向，计算正交旋转 R_align（p_vol = R_align @ p_colmap）。"""
++    with open(geo_transform_path, "r", encoding="utf-8") as fp:
++        geo = json.load(fp)
++    R_geo = np.asarray(geo["R"], dtype=np.float64)
++    if R_geo.shape != (3, 3):
++        raise ValueError(f"geo_transform.json 中的 R 形状非法：{R_geo.shape}")
++    # 用高斯最短轴法向在 ENU XY 平面统计 90° 模长主墙方位角，使主立面与屋檐对齐 TSDF 体素轴
++    theta_deg = 0.0
++    try:
++        with torch.no_grad():
++            n_col = gaussians.get_smallest_axis().detach().cpu().numpy().astype(np.float64)
++            scales = gaussians.get_scaling.detach().cpu().numpy().astype(np.float64)
++            opac = gaussians.get_opacity.detach().cpu().numpy().reshape(-1).astype(np.float64)
++        n_enu = n_col @ R_geo.T
++        n_enu /= np.maximum(np.linalg.norm(n_enu, axis=1, keepdims=True), 1e-12)
++        vert = (np.abs(n_enu[:, 2]) < 0.20) & (opac > 0.25)
++        if vert.sum() >= 500:
++            s_sorted = np.sort(scales[vert], axis=1)
++            w = np.clip(s_sorted[:, 1] * s_sorted[:, 2] * opac[vert], 0.0, 1.0)
++            az = np.mod(np.degrees(np.arctan2(n_enu[vert, 1], n_enu[vert, 0])), 90.0)
++            bins = 180  # 0.5° 分辨率
++            hist, edges = np.histogram(az, bins=bins, range=(0.0, 90.0), weights=w)
++            # 循环平滑 3° 窗口消除量化抖动
++            k = 3
++            padded = np.concatenate([hist[-k:], hist, hist[:k]])
++            smooth = np.convolve(padded, np.ones(2 * k + 1) / (2 * k + 1), mode="valid")
++            peak = int(np.argmax(smooth))
++            theta_deg = 0.5 * (edges[peak] + edges[peak + 1])
++    except Exception as exc:
++        print(f"[TSDF Align] 估计主墙方位角失败，仅对齐重力轴：{exc}", flush=True)
++
++    rad = np.deg2rad(-theta_deg)
++    c, s = np.cos(rad), np.sin(rad)
++    R_z = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
++    R_align = R_z @ R_geo
++    # 正交化保证 det=+1
++    u, _, vt = np.linalg.svd(R_align)
++    R_align = u @ vt
++    if np.linalg.det(R_align) < 0:
++        u[:, -1] *= -1
++        R_align = u @ vt
++    print(f"[TSDF Align] 已对齐 ENU 重力轴 + 建筑主墙方位角 {theta_deg:.2f}°", flush=True)
++    return R_align
++
++
++def filter_depth_multiview(ref_idx, ref_depth, views, depths_all, max_depth, min_views=2, pixel_th=1.5, rel_depth_th=0.02):
++    """用邻近视角的双向几何重投影一致性过滤飞点与玻璃/屋檐错深度。"""
++    ref_cam = views[ref_idx]
++    nbr_ids = [int(i) for i in ref_cam.nearest_id[:6] if 0 <= int(i) < len(views) and int(i) != ref_idx]
++    if len(nbr_ids) < min_views:
++        return ref_depth
++
++    H, W = ref_depth.shape
++    device = ref_depth.device
++    valid_ref = (ref_depth > 1e-4) & (ref_depth < max_depth)
++    if not valid_ref.any():
++        return ref_depth
++
++    ix, iy = torch.meshgrid(
++        torch.arange(W, device=device, dtype=torch.float32),
++        torch.arange(H, device=device, dtype=torch.float32),
++        indexing="xy",
++    )
++    # 参考相机像素反投到世界系（与 PGSR Camera 约定一致：W_w2c[:3,:3] = R_w2c.T）
++    x_cam = (ix - ref_cam.Cx) / ref_cam.Fx * ref_depth
++    y_cam = (iy - ref_cam.Cy) / ref_cam.Fy * ref_depth
++    pts_cam = torch.stack([x_cam, y_cam, ref_depth], dim=-1).reshape(-1, 3)
++    R_ref = torch.tensor(ref_cam.R, dtype=torch.float32, device=device)
++    T_ref = torch.tensor(ref_cam.T, dtype=torch.float32, device=device)
++    pts_w = (pts_cam - T_ref) @ R_ref.transpose(-1, -2)
++
++    consistent = torch.zeros(H * W, dtype=torch.int16, device=device)
++    ref_uv = torch.stack([ix, iy], dim=-1).reshape(-1, 2)
++
++    for nid in nbr_ids:
++        ncam = views[nid]
++        ndepth = depths_all[nid].to(device=device, dtype=torch.float32)
++        nh, nw = ndepth.shape
++        pts_n = pts_w @ ncam.world_view_transform[:3, :3] + ncam.world_view_transform[3, :3]
++        zn = pts_n[:, 2].clamp(min=1e-5)
++        un = pts_n[:, 0] * ncam.Fx / zn + ncam.Cx
++        vn = pts_n[:, 1] * ncam.Fy / zn + ncam.Cy
++        in_fov = (pts_n[:, 2] > 1e-4) & (un >= 1.0) & (un <= nw - 2.0) & (vn >= 1.0) & (vn <= nh - 2.0)
++
++        gx = 2.0 * (un / (nw - 1.0)) - 1.0
++        gy = 2.0 * (vn / (nh - 1.0)) - 1.0
++        grid = torch.stack([gx, gy], dim=-1).view(1, H, W, 2)
++        sampled_d = F.grid_sample(
++            ndepth[None, None], grid, mode="bilinear", padding_mode="zeros", align_corners=True
++        ).reshape(-1)
++        rel_err = (zn - sampled_d).abs() / zn
++
++        # 从邻近视角按 sampled_d 反投回参考视角，核查重投影像素误差
++        pts_n_back = torch.stack([
++            (un - ncam.Cx) / ncam.Fx * sampled_d,
++            (vn - ncam.Cy) / ncam.Fy * sampled_d,
++            sampled_d,
++        ], dim=-1)
++        R_n = torch.tensor(ncam.R, dtype=torch.float32, device=device)
++        T_n = torch.tensor(ncam.T, dtype=torch.float32, device=device)
++        pts_w_back = (pts_n_back - T_n) @ R_n.transpose(-1, -2)
++        pts_r_back = pts_w_back @ ref_cam.world_view_transform[:3, :3] + ref_cam.world_view_transform[3, :3]
++        zr = pts_r_back[:, 2].clamp(min=1e-5)
++        ur = pts_r_back[:, 0] * ref_cam.Fx / zr + ref_cam.Cx
++        vr = pts_r_back[:, 1] * ref_cam.Fy / zr + ref_cam.Cy
++        px_err = torch.sqrt((ur - ref_uv[:, 0]) ** 2 + (vr - ref_uv[:, 1]) ** 2)
++
++        ok = in_fov & (sampled_d > 1e-4) & (rel_err < rel_depth_th) & (px_err < pixel_th)
++        consistent += ok.to(torch.int16)
++
++    keep = valid_ref & (consistent.view(H, W) >= min_views)
++    out = ref_depth.clone()
++    out[~keep] = 0.0
++    return out
+ 
+ def clean_mesh(mesh, min_len=1000):
+     with o3d.utility.VerbosityContextManager(o3d.utility.VerbosityLevel.Debug) as cm:
+@@ -62,8 +181,10 @@ def post_process_mesh(mesh, cluster_to_keep=1):
+     print("num vertices post {}".format(len(mesh_0.vertices)))
+     return mesh_0
+ 
+-def render_set(model_path, name, iteration, views, scene, gaussians, pipeline, background, 
+-               app_model=None, max_depth=5.0, volume=None, use_depth_filter=False):
++def render_set(model_path, name, iteration, views, scene, gaussians, pipeline, background,
++               app_model=None, max_depth=5.0, volume=None, use_depth_filter=False,
++               depth_filter_angle=80.0, R_align=None, mv_depth_filter=False, mv_min_views=2,
++               mv_pixel_th=1.5, mv_rel_depth_th=0.02, edge_depth_grad_th=0.0, dms_provider=None):
+     gts_path = os.path.join(model_path, name, "ours_{}".format(iteration), "gt")
+     render_path = os.path.join(model_path, name, "ours_{}".format(iteration), "renders")
+     render_depth_path = os.path.join(model_path, name, "ours_{}".format(iteration), "renders_depth")
+@@ -106,24 +227,56 @@ def render_set(model_path, name, iteration, views, scene, gaussians, pipeline, b
+             view_dir = torch.nn.functional.normalize(view.get_rays(), p=2, dim=-1)
+             depth_normal = out["depth_normal"].permute(1,2,0)
+             depth_normal = torch.nn.functional.normalize(depth_normal, p=2, dim=-1)
+-            dot = torch.sum(view_dir*depth_normal, dim=-1).abs()
++            dot = torch.sum(view_dir*depth_normal, dim=-1).abs().clamp(0.0, 1.0)
+             angle = torch.acos(dot)
+-            mask = angle > (80.0 / 180 * 3.14159)
++            mask = angle > (float(depth_filter_angle) / 180.0 * 3.14159265)
+             depth_tsdf[mask] = 0
++
++        # 屋檐-天空交界处的深度跳变飞点剔除
++        if edge_depth_grad_th > 0.0:
++            d_pad = F.pad(depth_tsdf[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
++            d_nbr_max = torch.maximum(
++                torch.maximum((d_pad[1:-1, 1:-1] - d_pad[:-2, 1:-1]).abs(), (d_pad[1:-1, 1:-1] - d_pad[2:, 1:-1]).abs()),
++                torch.maximum((d_pad[1:-1, 1:-1] - d_pad[1:-1, :-2]).abs(), (d_pad[1:-1, 1:-1] - d_pad[1:-1, 2:]).abs()),
++            )
++            jump_mask = (d_nbr_max / depth_tsdf.clamp(min=1e-4)) > float(edge_depth_grad_th)
++            depth_tsdf[jump_mask] = 0
++
++        # 仅剔除图像上部且远深度的真实天空，避免俯拍玻璃天窗反光被 DMS 误标为 sky 而挖穿屋顶
++        if dms_provider is not None and dms_provider.has_dms:
++            dms = dms_provider.get_dms_masks(view.image_name, H, W, device=depth_tsdf.device)
++            if dms is not None and dms["sky"].any():
++                true_sky = dms["sky"].clone()
++                true_sky[int(H * 0.4):, :] = False
++                true_sky &= (depth_tsdf > max_depth * 0.65)
++                if true_sky.any():
++                    sky_f = true_sky.float()[None, None]
++                    sky_dil = F.max_pool2d(sky_f, kernel_size=3, stride=1, padding=1)[0, 0] > 0.5
++                    depth_tsdf[sky_dil] = 0
++
+         depths_tsdf_fusion.append(depth_tsdf.squeeze().cpu())
+-        
++
+     if volume is not None:
+-        depths_tsdf_fusion = torch.stack(depths_tsdf_fusion, dim=0)
++        total_valid_before, total_valid_after = 0, 0
+         for idx, view in enumerate(tqdm(views, desc="TSDF Fusion progress")):
+             ref_depth = depths_tsdf_fusion[idx].cuda()
++            vh, vw = ref_depth.shape
+ 
+             if view.mask is not None:
+                 ref_depth[view.mask.squeeze() < 0.5] = 0
+             ref_depth[ref_depth>max_depth] = 0
++            total_valid_before += int((ref_depth > 1e-4).sum().item())
++            if mv_depth_filter:
++                ref_depth = filter_depth_multiview(
++                    idx, ref_depth, views, depths_tsdf_fusion, max_depth,
++                    min_views=mv_min_views, pixel_th=mv_pixel_th, rel_depth_th=mv_rel_depth_th,
++                )
++            total_valid_after += int((ref_depth > 1e-4).sum().item())
+             ref_depth = ref_depth.detach().cpu().numpy()
+-            
++
+             pose = np.identity(4)
+-            pose[:3,:3] = view.R.transpose(-1,-2)
++            R_w2c = view.R.transpose(-1,-2)
++            pose[:3,:3] = (R_w2c @ R_align.T) if R_align is not None else R_w2c
+             pose[:3, 3] = view.T
+             color = o3d.io.read_image(os.path.join(render_path, view.image_name + ".jpg"))
+             depth = o3d.geometry.Image((ref_depth*1000).astype(np.uint16))
+@@ -131,40 +284,68 @@ def render_set(model_path, name, iteration, views, scene, gaussians, pipeline, b
+                 color, depth, depth_scale=1000.0, depth_trunc=max_depth, convert_rgb_to_intensity=False)
+             volume.integrate(
+                 rgbd,
+-                o3d.camera.PinholeCameraIntrinsic(W, H, view.Fx, view.Fy, view.Cx, view.Cy),
++                o3d.camera.PinholeCameraIntrinsic(vw, vh, view.Fx, view.Fy, view.Cx, view.Cy),
+                 pose)
++        if mv_depth_filter and total_valid_before > 0:
++            ratio = 100.0 * total_valid_after / total_valid_before
++            print(f"[MV Depth Filter] 保留多视角一致深度像素 {ratio:.1f}% ({total_valid_after:,}/{total_valid_before:,})", flush=True)
+ 
+ def render_sets(dataset : ModelParams, iteration : int, pipeline : PipelineParams, skip_train : bool, skip_test : bool,
+-                 max_depth : float, voxel_size : float, num_cluster: int, use_depth_filter : bool):
++                 max_depth : float, voxel_size : float, num_cluster: int, use_depth_filter : bool,
++                 depth_filter_angle : float = 80.0, sdf_trunc_mult : float = 4.0, align_geo_transform : str = "",
++                 mv_depth_filter : bool = False, mv_min_views : int = 2,
++                 mv_pixel_th : float = 1.5, mv_rel_depth_th : float = 0.02,
++                 edge_depth_grad_th : float = 0.0, dms_mask_dir : str = "",
++                 mesh_out_prefix : str = ""):
+     with torch.no_grad():
+         gaussians = GaussianModel(dataset.sh_degree)
+         scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False)
+-        # app_model = AppModel()
+-        # app_model.load_weights(scene.model_path)
+-        # app_model.eval()
+-        # app_model.cuda()
+ 
+         bg_color = [1,1,1] if dataset.white_background else [0, 0, 0]
+         background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
+         volume = o3d.pipelines.integration.ScalableTSDFVolume(
+             voxel_length=voxel_size,
+-            sdf_trunc=4.0*voxel_size,
++            sdf_trunc=float(sdf_trunc_mult) * voxel_size,
+             color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8)
+ 
++        R_align = None
++        if align_geo_transform and os.path.isfile(align_geo_transform):
++            R_align = compute_tsdf_align_rotation(align_geo_transform, gaussians)
++
++        dms_provider = None
++        if dms_mask_dir and os.path.isdir(dms_mask_dir):
++            dms_provider = GeoPriorProvider(dms_mask_dir=dms_mask_dir)
++
+         if not skip_train:
+-            render_set(dataset.model_path, "train", scene.loaded_iter, scene.getTrainCameras(), scene, gaussians, pipeline, background, 
+-                       max_depth=max_depth, volume=volume, use_depth_filter=use_depth_filter)
++            render_set(dataset.model_path, "train", scene.loaded_iter, scene.getTrainCameras(), scene, gaussians, pipeline, background,
++                       max_depth=max_depth, volume=volume, use_depth_filter=use_depth_filter,
++                       depth_filter_angle=depth_filter_angle, R_align=R_align, mv_depth_filter=mv_depth_filter,
++                       mv_min_views=mv_min_views, mv_pixel_th=mv_pixel_th, mv_rel_depth_th=mv_rel_depth_th,
++                       edge_depth_grad_th=edge_depth_grad_th, dms_provider=dms_provider)
+             print(f"extract_triangle_mesh")
+             mesh = volume.extract_triangle_mesh()
++            # 提取网格后立即释放体素哈希表内存，避免后续 post_process_mesh 聚类 OOM
++            del volume
++            import gc
++            gc.collect()
++            if R_align is not None:
++                # 逆旋转回原始 COLMAP 世界坐标系，下游接口 100% 透明兼容
++                verts = np.asarray(mesh.vertices)
++                mesh.vertices = o3d.utility.Vector3dVector(verts @ R_align)
++                if mesh.has_vertex_normals():
++                    vnorms = np.asarray(mesh.vertex_normals)
++                    mesh.vertex_normals = o3d.utility.Vector3dVector(vnorms @ R_align)
+ 
+             path = os.path.join(dataset.model_path, "mesh")
+             os.makedirs(path, exist_ok=True)
+-            
+-            o3d.io.write_triangle_mesh(os.path.join(path, "tsdf_fusion.ply"), mesh, 
++            raw_name = f"{mesh_out_prefix}tsdf_fusion.ply"
++            post_name = f"{mesh_out_prefix}tsdf_fusion_post.ply"
++
++            o3d.io.write_triangle_mesh(os.path.join(path, raw_name), mesh,
+                                        write_triangle_uvs=True, write_vertex_colors=True, write_vertex_normals=True)
+-            
++
+             mesh = post_process_mesh(mesh, num_cluster)
+-            o3d.io.write_triangle_mesh(os.path.join(path, "tsdf_fusion_post.ply"), mesh, 
++            o3d.io.write_triangle_mesh(os.path.join(path, post_name), mesh,
+                                        write_triangle_uvs=True, write_vertex_colors=True, write_vertex_normals=True)
+ 
+         if not skip_test:
+@@ -184,6 +365,23 @@ if __name__ == "__main__":
+     parser.add_argument("--voxel_size", default=0.002, type=float)
+     parser.add_argument("--num_cluster", default=1, type=int)
+     parser.add_argument("--use_depth_filter", action="store_true")
++    parser.add_argument("--depth_filter_angle", default=80.0, type=float,
++                        help="掠射角剔除阈值（度，默认 80；挑檐/底层凹角多时可放宽到 85 减少空洞）")
++    parser.add_argument("--sdf_trunc_mult", default=4.0, type=float,
++                        help="TSDF 截断半径倍数（默认 4.0，细体素防破洞模式推荐 5.0）")
++    parser.add_argument("--align_geo_transform", default="", type=str,
++                        help="传入 geo_transform.json 将 TSDF 体素网格对齐 ENU 重力轴+主墙方向，出网后自动转回 COLMAP 坐标")
++    parser.add_argument("--mv_depth_filter", action="store_true",
++                        help="启用多视角深度重投影一致性过滤，剔除飞点与屋檐拉丝")
++    parser.add_argument("--mv_min_views", default=2, type=int)
++    parser.add_argument("--mv_pixel_th", default=1.5, type=float)
++    parser.add_argument("--mv_rel_depth_th", default=0.02, type=float)
++    parser.add_argument("--edge_depth_grad_th", default=0.0, type=float,
++                        help="单图相邻像素相对深度跳变剔除阈值（0=关闭，注意对细格栅/屋檐可能挖洞）")
++    parser.add_argument("--dms_mask_dir", default="", type=str,
++                        help="可选：传入 DMS raw_masks 目录，TSDF 融合前剔除图像上部远深度真实天空")
++    parser.add_argument("--mesh_out_prefix", default="", type=str,
++                        help="可选：输出网格文件名前缀（便于保留原 tsdf_fusion_post.ply 做对照）")
+ 
+     args = get_combined_args(parser)
+     print("Rendering " + args.model_path)
+@@ -191,4 +389,18 @@ if __name__ == "__main__":
+     # Initialize system state (RNG)
+     safe_state(args.quiet)
+     print(f"multi_view_num {model.multi_view_num}")
+-    render_sets(model.extract(args), args.iteration, pipeline.extract(args), args.skip_train, args.skip_test, args.max_depth, args.voxel_size, args.num_cluster, args.use_depth_filter)
+\ No newline at end of file
++    render_sets(
++        model.extract(args), args.iteration, pipeline.extract(args),
++        args.skip_train, args.skip_test, args.max_depth, args.voxel_size,
++        args.num_cluster, args.use_depth_filter,
++        depth_filter_angle=args.depth_filter_angle,
++        sdf_trunc_mult=args.sdf_trunc_mult,
++        align_geo_transform=args.align_geo_transform,
++        mv_depth_filter=args.mv_depth_filter,
++        mv_min_views=args.mv_min_views,
++        mv_pixel_th=args.mv_pixel_th,
++        mv_rel_depth_th=args.mv_rel_depth_th,
++        edge_depth_grad_th=args.edge_depth_grad_th,
++        dms_mask_dir=args.dms_mask_dir,
++        mesh_out_prefix=args.mesh_out_prefix,
++    )
+\ No newline at end of file
 diff --git a/scene/gaussian_model.py b/scene/gaussian_model.py
 index e7a691c..38f2b57 100644
 --- a/scene/gaussian_model.py
@@ -295,7 +656,7 @@ index 64b1e77..4aca663 100644
  
      print("Done.")
 diff --git a/train.py b/train.py
-index 29508f0..2a2dce8 100644
+index 29508f0..498f935 100644
 --- a/train.py
 +++ b/train.py
 @@ -8,7 +8,6 @@
@@ -306,7 +667,15 @@ index 29508f0..2a2dce8 100644
  import os
  from datetime import datetime
  import torch
-@@ -78,7 +77,7 @@ def gen_virtul_cam(cam, trans_noise=1.0, deg_noise=15.0):
+@@ -16,6 +15,7 @@ import random
+ import numpy as np
+ from random import randint
+ from utils.loss_utils import l1_loss, ssim, lncc, get_img_grad_weight
++from utils.geo_priors import GeoPriorProvider, compute_geo_prior_losses
+ from utils.graphics_utils import patch_offsets, patch_warp
+ from gaussian_renderer import render, network_gui
+ import sys, time
+@@ -78,7 +78,7 @@ def gen_virtul_cam(cam, trans_noise=1.0, deg_noise=15.0):
                          preload_img=False, data_device = "cuda")
      return virtul_cam
  
@@ -315,7 +684,7 @@ index 29508f0..2a2dce8 100644
      first_iter = 0
      tb_writer = prepare_output_and_logger(dataset)
      # backup main code
-@@ -95,14 +94,21 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+@@ -95,14 +95,21 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
  
      gaussians = GaussianModel(dataset.sh_degree)
      scene = Scene(dataset, gaussians)
@@ -339,7 +708,118 @@ index 29508f0..2a2dce8 100644
          gaussians.restore(model_params, opt)
          app_model.load_weights(scene.model_path)
  
-@@ -483,6 +489,8 @@ if __name__ == "__main__":
+@@ -117,7 +124,25 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+     ema_single_view_for_log = 0.0
+     ema_multi_view_geo_for_log = 0.0
+     ema_multi_view_pho_for_log = 0.0
+-    normal_loss, geo_loss, ncc_loss = None, None, None
++    ema_prior_for_log = 0.0
++    normal_loss, geo_loss, ncc_loss, prior_loss = None, None, None, None
++
++    use_geo_priors = (
++        opt.mono_normal_weight > 0.0
++        or opt.gravity_ortho_weight > 0.0
++        or opt.normal_tv_weight > 0.0
++        or (bool(opt.dms_mask_dir) and opt.glass_ncc_scale < 1.0)
++    )
++    geo_prior_provider = None
++    if use_geo_priors:
++        geo_prior_provider = GeoPriorProvider(
++            normal_prior_dir=opt.normal_prior_dir,
++            dms_mask_dir=opt.dms_mask_dir,
++            dms_taxonomy_path=opt.dms_taxonomy_path,
++            dms_mask_mode=opt.dms_mask_mode,
++            geo_transform_path=opt.geo_transform_path,
++        )
++
+     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
+     first_iter += 1
+     debug_path = os.path.join(scene.model_path, "debug")
+@@ -159,8 +184,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+             pipe.debug = True
+ 
+         bg = torch.rand((3), device="cuda") if opt.random_background else background
++        need_plane = (iteration > opt.single_view_weight_from_iter) or (
++            geo_prior_provider is not None and iteration > opt.prior_weight_from_iter
++        )
+         render_pkg = render(viewpoint_cam, gaussians, pipe, bg, app_model=app_model,
+-                            return_plane=iteration>opt.single_view_weight_from_iter, return_depth_normal=iteration>opt.single_view_weight_from_iter)
++                            return_plane=need_plane, return_depth_normal=need_plane)
+         image, viewspace_point_tensor, visibility_filter, radii = \
+             render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
+         
+@@ -181,6 +209,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+             min_scale_loss = sorted_scale[...,0]
+             loss += opt.scale_loss_weight * min_scale_loss.mean()
+         # single-view loss
++        image_weight = None
+         if iteration > opt.single_view_weight_from_iter:
+             weight = opt.single_view_weight
+             normal = render_pkg["rendered_normal"]
+@@ -195,6 +224,27 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+                 normal_loss = weight * (((depth_normal - normal)).abs().sum(0)).mean()
+             loss += (normal_loss)
+ 
++        # 语义与几何先验正则（单目法向 + 重力轴软正交 + 语义内法向平滑）
++        view_dms = None
++        prior_loss = None
++        if geo_prior_provider is not None and iteration > opt.prior_weight_from_iter:
++            if image_weight is None:
++                image_weight = (1.0 - get_img_grad_weight(gt_image)).clamp(0, 1).detach() ** 2
++            prior_loss, _, view_dms = compute_geo_prior_losses(
++                render_pkg["rendered_normal"],
++                render_pkg.get("depth_normal"),
++                gt_image,
++                image_weight,
++                viewpoint_cam,
++                geo_prior_provider,
++                mono_normal_weight=opt.mono_normal_weight,
++                gravity_ortho_weight=opt.gravity_ortho_weight,
++                gravity_angle_thresh=opt.gravity_angle_thresh,
++                normal_tv_weight=opt.normal_tv_weight,
++                glass_prior_boost=opt.glass_prior_boost,
++            )
++            loss += prior_loss
++
+         # multi-view loss
+         if iteration > opt.multi_view_weight_from_iter:
+             nearest_cam = None if len(viewpoint_cam.nearest_id) == 0 else scene.getTrainCameras()[random.sample(viewpoint_cam.nearest_id,1)[0]]
+@@ -322,7 +372,15 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+                         ## compute loss
+                         ncc, ncc_mask = lncc(ref_gray_val, sampled_gray_val)
+                         mask = ncc_mask.reshape(-1)
+-                        ncc = ncc.reshape(-1) * weights
++                        ncc_weights = weights
++                        if geo_prior_provider is not None and geo_prior_provider.has_dms and opt.glass_ncc_scale < 1.0:
++                            if view_dms is None:
++                                _ph, _pw = render_pkg['plane_depth'].squeeze().shape
++                                view_dms = geo_prior_provider.get_dms_masks(viewpoint_cam.image_name, _ph, _pw, device=weights.device)
++                            if view_dms is not None:
++                                glass_flat = view_dms["glass"].reshape(-1)[valid_indices]
++                                ncc_weights = torch.where(glass_flat, weights * float(opt.glass_ncc_scale), weights)
++                        ncc = ncc.reshape(-1) * ncc_weights
+                         ncc = ncc[mask].squeeze()
+ 
+                         if mask.sum() > 0:
+@@ -338,6 +396,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+             ema_single_view_for_log = 0.4 * normal_loss.item() if normal_loss is not None else 0.0 + 0.6 * ema_single_view_for_log
+             ema_multi_view_geo_for_log = 0.4 * geo_loss.item() if geo_loss is not None else 0.0 + 0.6 * ema_multi_view_geo_for_log
+             ema_multi_view_pho_for_log = 0.4 * ncc_loss.item() if ncc_loss is not None else 0.0 + 0.6 * ema_multi_view_pho_for_log
++            if prior_loss is not None:
++                ema_prior_for_log = 0.4 * prior_loss.item() + 0.6 * ema_prior_for_log
+             if iteration % 10 == 0:
+                 loss_dict = {
+                     "Loss": f"{ema_loss_for_log:.{5}f}",
+@@ -346,6 +406,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+                     "Pho": f"{ema_multi_view_pho_for_log:.{5}f}",
+                     "Points": f"{len(gaussians.get_xyz)}"
+                 }
++                if geo_prior_provider is not None:
++                    loss_dict["Prior"] = f"{ema_prior_for_log:.{5}f}"
+                 progress_bar.set_postfix(loss_dict)
+                 progress_bar.update(10)
+             if iteration == opt.iterations:
+@@ -483,6 +545,8 @@ if __name__ == "__main__":
      parser.add_argument("--quiet", action="store_true")
      parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
      parser.add_argument("--start_checkpoint", type=str, default = None)
@@ -348,7 +828,7 @@ index 29508f0..2a2dce8 100644
      args = parser.parse_args(sys.argv[1:])
      args.save_iterations.append(args.iterations)
      
-@@ -494,7 +502,7 @@ if __name__ == "__main__":
+@@ -494,7 +558,7 @@ if __name__ == "__main__":
      # Start GUI server, configure and run training
      # network_gui.init(args.ip, args.port)
      torch.autograd.set_detect_anomaly(args.detect_anomaly)
@@ -357,3 +837,483 @@ index 29508f0..2a2dce8 100644
  
      # All done
      print("\nTraining complete.")
+diff --git a/utils/geo_priors.py b/utils/geo_priors.py
+new file mode 100644
+index 0000000..5e90ddd
+--- /dev/null
++++ b/utils/geo_priors.py
+@@ -0,0 +1,474 @@
++"""PGSR 训练期语义与几何先验模块（单目法向 + 重力轴软正交 + 语义内法向平滑 + 玻璃保护）。
++
++设计目标：
++  1. 零显存常驻压力：法向图与 DMS 掩码在 CPU 侧用 LRU 缓存按需读取，每步只把当前 1 个视角送上 GPU；
++  2. 严格坐标系对齐：
++     - PGSR 的 rendered_normal / depth_normal 位于 OpenCV 相机系（+X右/+Y下/+Z前），朝向相机（正面 n_z < 0）；
++     - geo_transform.json 满足 ENU ≈ s * R * colmap + t，故 COLMAP 世界系重力向上轴为 up_world = R[2, :]；
++     - 乘以 viewpoint_cam.world_view_transform[:3, :3]（行向量 world->cam 旋转）即可直接转入当前相机系。
++  3. 默认完全静默：所有权重默认 0，未开启时不加载任何额外文件，与原版 PGSR 行为完全一致。
++"""
++from collections import OrderedDict
++import json
++import math
++import os
++
++import cv2
++import numpy as np
++import torch
++import torch.nn.functional as F
++
++# DMS46 类别分组（依据 ml-dms-dataset/taxonomy.json shortnames 索引）
++_DMS46_STRUCTURAL_NAMES = {
++    "brick", "ceilingtile", "ceramic", "chalkboard", "concrete",
++    "engineeredstone", "metal", "paint", "paper", "plastic",
++    "clearplastic", "polishedstone", "stone", "tile", "wallpaper",
++    "whiteboard", "wood", "asphalt",
++}
++_DMS46_GLASS_NAMES = {"glass", "mirror"}
++_DMS46_SKY_NAMES = {"sky"}
++
++# 无 taxonomy.json 时的内置 DMS46 taxonomy ID 分组
++_DMS46_DEFAULT_STRUCTURAL_IDS = {3, 6, 7, 8, 10, 12, 26, 29, 30, 33, 34, 43, 44, 46, 47, 50, 52, 56}
++_DMS46_DEFAULT_GLASS_IDS = {20, 27}
++_DMS46_DEFAULT_SKY_IDS = {38}
++
++# 六类主线约定（background=0, vegetation=1, asphalt=2, concrete=3, glass=4, metal=5）
++_SIX_STRUCTURAL_IDS = {2, 3, 5}
++_SIX_GLASS_IDS = {4}
++_SIX_SKY_IDS = set()
++
++
++def _index_dir_by_stem(directory):
++    if not directory or not os.path.isdir(directory):
++        return {}
++    mapping = {}
++    for name in os.listdir(directory):
++        full = os.path.join(directory, name)
++        if os.path.isfile(full):
++            stem = os.path.splitext(name)[0].casefold()
++            mapping[stem] = full
++    return mapping
++
++
++def _build_dms_luts(taxonomy_path, mask_mode):
++    """构建 256 长度查找表：返回 (struct_lut, glass_lut, sky_lut)，均为 bool ndarray。"""
++    struct_lut = np.zeros(256, dtype=bool)
++    glass_lut = np.zeros(256, dtype=bool)
++    sky_lut = np.zeros(256, dtype=bool)
++
++    if mask_mode == "six":
++        for i in _SIX_STRUCTURAL_IDS:
++            struct_lut[i] = True
++        for i in _SIX_GLASS_IDS:
++            glass_lut[i] = True
++        for i in _SIX_SKY_IDS:
++            sky_lut[i] = True
++        return struct_lut, glass_lut, sky_lut
++
++    if taxonomy_path and os.path.isfile(taxonomy_path):
++        with open(taxonomy_path, "r", encoding="utf-8") as fp:
++            tax = json.load(fp)
++        shortnames = tax.get("shortnames", [])
++        for idx, name in enumerate(shortnames):
++            if idx >= 256:
++                break
++            lname = str(name).strip().lower()
++            if lname in _DMS46_STRUCTURAL_NAMES:
++                struct_lut[idx] = True
++            elif lname in _DMS46_GLASS_NAMES:
++                glass_lut[idx] = True
++            elif lname in _DMS46_SKY_NAMES:
++                sky_lut[idx] = True
++        return struct_lut, glass_lut, sky_lut
++
++    for i in _DMS46_DEFAULT_STRUCTURAL_IDS:
++        struct_lut[i] = True
++    for i in _DMS46_DEFAULT_GLASS_IDS:
++        glass_lut[i] = True
++    for i in _DMS46_DEFAULT_SKY_IDS:
++        sky_lut[i] = True
++    return struct_lut, glass_lut, sky_lut
++
++
++class GeoPriorProvider:
++    """按需加载并缓存单目法向先验、DMS 语义掩码与地理重力轴。"""
++
++    def __init__(
++        self,
++        normal_prior_dir="",
++        dms_mask_dir="",
++        dms_taxonomy_path="",
++        dms_mask_mode="auto",
++        geo_transform_path="",
++        max_cache_items=128,
++    ):
++        self.normal_files = _index_dir_by_stem(normal_prior_dir)
++        self.dms_files = _index_dir_by_stem(dms_mask_dir)
++        self.max_cache_items = max(8, int(max_cache_items))
++        self._normal_cache = OrderedDict()
++        self._dms_cache = OrderedDict()
++
++        # 自动判断 DMS46 还是 6 类掩码
++        resolved_mode = dms_mask_mode
++        if resolved_mode == "auto":
++            if dms_taxonomy_path and os.path.isfile(dms_taxonomy_path):
++                resolved_mode = "dms46"
++            elif dms_mask_dir and "raw_masks" in os.path.normpath(dms_mask_dir).lower():
++                resolved_mode = "dms46"
++            elif self.dms_files:
++                sample_paths = list(self.dms_files.values())[:5]
++                max_val = 0
++                for p in sample_paths:
++                    m = cv2.imread(p, cv2.IMREAD_UNCHANGED)
++                    if m is not None:
++                        valid = m[m != 255]
++                        if valid.size:
++                            max_val = max(max_val, int(valid.max()))
++                resolved_mode = "dms46" if max_val > 5 else "six"
++            else:
++                resolved_mode = "dms46"
++        self.dms_mask_mode = resolved_mode
++        self.struct_lut, self.glass_lut, self.sky_lut = _build_dms_luts(dms_taxonomy_path, resolved_mode)
++
++        # 从 geo_transform.json 读取 COLMAP 世界系重力向上单位向量
++        self.up_world = None
++        if geo_transform_path and os.path.isfile(geo_transform_path):
++            with open(geo_transform_path, "r", encoding="utf-8") as fp:
++                geo = json.load(fp)
++            R = np.asarray(geo["R"], dtype=np.float64)
++            if R.shape != (3, 3):
++                raise ValueError(f"geo_transform.json 中的 R 形状非法：{R.shape}")
++            up = R[2, :]
++            up_norm = float(np.linalg.norm(up))
++            if up_norm < 1e-8:
++                raise ValueError("geo_transform.json 中 R 的第三行范数为 0。")
++            dev = "cuda" if torch.cuda.is_available() else "cpu"
++            self.up_world = torch.tensor((up / up_norm).astype(np.float32), dtype=torch.float32, device=dev)
++
++        print(
++            f"[GeoPriors] 法向先验文件={len(self.normal_files)}  "
++            f"DMS掩码文件={len(self.dms_files)}(mode={self.dms_mask_mode})  "
++            f"重力轴={'已加载' if self.up_world is not None else '未启用'}",
++            flush=True,
++        )
++
++    @property
++    def has_normals(self):
++        return len(self.normal_files) > 0
++
++    @property
++    def has_dms(self):
++        return len(self.dms_files) > 0
++
++    @property
++    def has_gravity(self):
++        return self.up_world is not None
++
++    def _put_cache(self, cache, key, val):
++        cache[key] = val
++        cache.move_to_end(key)
++        while len(cache) > self.max_cache_items:
++            cache.popitem(last=False)
++
++    def get_normal_prior(self, image_name, height, width, device="cuda"):
++        """返回 (prior_n[3,H,W] float32, prior_valid[H,W] bool)；找不到文件返回 (None, None)。"""
++        if not self.normal_files:
++            return None, None
++        stem = os.path.splitext(os.path.basename(image_name))[0].casefold()
++        path = self.normal_files.get(stem)
++        if path is None:
++            return None, None
++        key = (stem, height, width)
++        cached = self._normal_cache.get(key)
++        if cached is not None:
++            self._normal_cache.move_to_end(key)
++            n_cpu, v_cpu = cached
++            return (
++                torch.from_numpy(n_cpu).to(device=device, dtype=torch.float32, non_blocking=True),
++                torch.from_numpy(v_cpu).to(device=device, dtype=torch.bool, non_blocking=True),
++            )
++
++        if path.lower().endswith(".npy"):
++            arr = np.load(path).astype(np.float32)
++            if arr.ndim == 3 and arr.shape[0] == 3 and arr.shape[2] != 3:
++                arr = arr.transpose(1, 2, 0)
++        else:
++            raw = cv2.imread(path, cv2.IMREAD_UNCHANGED)
++            if raw is None or raw.ndim != 3 or raw.shape[2] < 3:
++                return None, None
++            rgb = raw[:, :, :3][:, :, ::-1]
++            denom = 65535.0 if rgb.dtype == np.uint16 else 255.0
++            arr = rgb.astype(np.float32) / denom * 2.0 - 1.0
++
++        if arr.shape[:2] != (height, width):
++            arr = cv2.resize(arr, (width, height), interpolation=cv2.INTER_LINEAR)
++        norm = np.linalg.norm(arr, axis=-1, keepdims=True)
++        valid = (norm[..., 0] > 0.2) & np.isfinite(norm[..., 0])
++        arr = arr / np.maximum(norm, 1e-8)
++        n_chw_f16 = np.ascontiguousarray(arr.transpose(2, 0, 1).astype(np.float16))
++        self._put_cache(self._normal_cache, key, (n_chw_f16, valid))
++        return (
++            torch.from_numpy(n_chw_f16).to(device=device, dtype=torch.float32, non_blocking=True),
++            torch.from_numpy(valid).to(device=device, dtype=torch.bool, non_blocking=True),
++        )
++
++    def get_dms_masks(self, image_name, height, width, device="cuda"):
++        """返回字典 {raw_id[H,W] uint8, struct[H,W] bool, glass[H,W] bool, sky[H,W] bool}；缺失时返回 None。"""
++        if not self.dms_files:
++            return None
++        stem = os.path.splitext(os.path.basename(image_name))[0].casefold()
++        path = self.dms_files.get(stem)
++        if path is None:
++            return None
++        key = (stem, height, width)
++        cached = self._dms_cache.get(key)
++        if cached is not None:
++            self._dms_cache.move_to_end(key)
++            raw_u8, st, gl, sk = cached
++        else:
++            raw = cv2.imread(path, cv2.IMREAD_UNCHANGED)
++            if raw is None:
++                return None
++            if raw.ndim == 3:
++                raw = raw[:, :, 0]
++            if raw.shape[:2] != (height, width):
++                raw = cv2.resize(raw, (width, height), interpolation=cv2.INTER_NEAREST)
++            raw_u8 = np.ascontiguousarray(raw.astype(np.uint8))
++            st = self.struct_lut[raw_u8]
++            gl = self.glass_lut[raw_u8]
++            sk = self.sky_lut[raw_u8]
++            self._put_cache(self._dms_cache, key, (raw_u8, st, gl, sk))
++
++        return {
++            "raw_id": torch.from_numpy(raw_u8).to(device=device, non_blocking=True),
++            "struct": torch.from_numpy(st).to(device=device, dtype=torch.bool, non_blocking=True),
++            "glass": torch.from_numpy(gl).to(device=device, dtype=torch.bool, non_blocking=True),
++            "sky": torch.from_numpy(sk).to(device=device, dtype=torch.bool, non_blocking=True),
++        }
++
++
++def _safe_unit_normal(normal_chw, min_norm=0.1):
++    norm = normal_chw.norm(dim=0, keepdim=True)
++    valid = (norm.squeeze(0) > min_norm).detach()
++    unit = normal_chw / norm.clamp(min=1e-6)
++    return unit, valid
++
++
++def compute_geo_prior_losses(
++    rendered_normal,
++    depth_normal,
++    gt_image,
++    image_weight,
++    viewpoint_cam,
++    provider,
++    mono_normal_weight=0.0,
++    gravity_ortho_weight=0.0,
++    gravity_angle_thresh=15.0,
++    normal_tv_weight=0.0,
++    glass_prior_boost=2.0,
++):
++    """计算四项中的三项图像空间几何先验损失，并返回 (total_prior_loss, stats_dict, dms_masks)。"""
++    _, H, W = rendered_normal.shape
++    device = rendered_normal.device
++    zero = rendered_normal.new_zeros(())
++
++    dms = provider.get_dms_masks(viewpoint_cam.image_name, H, W, device=device) if provider.has_dms else None
++    if dms is not None:
++        struct_mask = dms["struct"]
++        glass_mask = dms["glass"]
++        sky_mask = dms["sky"]
++        raw_id = dms["raw_id"]
++    else:
++        struct_mask = torch.ones((H, W), dtype=torch.bool, device=device)
++        glass_mask = torch.zeros((H, W), dtype=torch.bool, device=device)
++        sky_mask = torch.zeros((H, W), dtype=torch.bool, device=device)
++        raw_id = torch.ones((H, W), dtype=torch.uint8, device=device)
++
++    planar_region = (struct_mask | glass_mask) & (~sky_mask)
++    n_unit, n_valid = _safe_unit_normal(rendered_normal)
++    dn_unit, dn_valid = (
++        _safe_unit_normal(depth_normal) if depth_normal is not None else (None, None)
++    )
++
++    total = zero
++    stats = {"mono_n": 0.0, "grav": 0.0, "tv_n": 0.0}
++
++    # 1. 单目法向先验损失（同时监督 rendered_normal 与 depth_normal，直接拉平 TSDF 融合深度）
++    if mono_normal_weight > 0.0 and provider.has_normals:
++        prior_n, prior_valid = provider.get_normal_prior(viewpoint_cam.image_name, H, W, device=device)
++        if prior_n is not None:
++            active_n = n_valid & prior_valid & planar_region
++            if active_n.any():
++                # 保留 0.15 底权使带细纹理砖墙也对齐，平坦/弱纹理墙面给满权重
++                w_base = (0.15 + 0.85 * image_weight).detach()
++                w_map = torch.where(glass_mask, w_base * float(glass_prior_boost), w_base)
++                w_n = w_map * active_n.float()
++                cos_err = 1.0 - (n_unit * prior_n).sum(dim=0)
++                l1_err = (n_unit - prior_n).abs().sum(dim=0)
++                loss_rn = ((cos_err + 0.5 * l1_err) * w_n).sum() / w_n.sum().clamp(min=1.0)
++
++                loss_dn = zero
++                if dn_unit is not None:
++                    active_d = dn_valid & prior_valid & planar_region
++                    if active_d.any():
++                        w_d = w_map * active_d.float()
++                        cos_d = 1.0 - (dn_unit * prior_n).sum(dim=0)
++                        l1_d = (dn_unit - prior_n).abs().sum(dim=0)
++                        loss_dn = ((cos_d + 0.5 * l1_d) * w_d).sum() / w_d.sum().clamp(min=1.0)
++
++                mono_loss = float(mono_normal_weight) * (loss_rn + 0.5 * loss_dn)
++                total = total + mono_loss
++                stats["mono_n"] = float(mono_loss.detach().item())
++
++    # 2. 重力轴软正交约束（接近竖直墙面拉铅垂，接近水平屋面/地面拉水平，斜坡屋面不误伤）
++    if gravity_ortho_weight > 0.0 and provider.has_gravity:
++        W_w2c = viewpoint_cam.world_view_transform[:3, :3].to(device=device, dtype=torch.float32)
++        up_cam = F.normalize(torch.matmul(provider.up_world.to(device), W_w2c), dim=0)
++        sin_th = math.sin(math.radians(float(gravity_angle_thresh)))
++        cos_th = math.cos(math.radians(float(gravity_angle_thresh)))
++
++        def _gravity_term(unit_n, valid_m):
++            c = (unit_n * up_cam[:, None, None]).sum(dim=0).abs()
++            c_det = c.detach()
++            g_mask = valid_m & planar_region
++            wall_m = g_mask & (c_det < sin_th)
++            horiz_m = g_mask & (c_det > cos_th)
++            denom = (wall_m.float().sum() + horiz_m.float().sum()).clamp(min=1.0)
++            if not (wall_m.any() or horiz_m.any()):
++                return zero
++            return ((c * c) * wall_m.float() + ((1.0 - c) ** 2) * horiz_m.float()).sum() / denom
++
++        g_rn = _gravity_term(n_unit, n_valid)
++        g_dn = _gravity_term(dn_unit, dn_valid) if dn_unit is not None else zero
++        grav_loss = float(gravity_ortho_weight) * (g_rn + 0.5 * g_dn)
++        total = total + grav_loss
++        stats["grav"] = float(grav_loss.detach().item())
++
++    # 3. 语义内边缘感知法向 TV 平滑（同 DMS 类且低图像梯度处压平局部法向抖动，跨边缘断开）
++    if normal_tv_weight > 0.0:
++        beta = 10.0
++
++        def _tv_term(unit_n, valid_m):
++            # 水平相邻 (y, x) - (y, x+1)
++            m_x = valid_m[:, :-1] & valid_m[:, 1:] & planar_region[:, :-1] & planar_region[:, 1:] & (raw_id[:, :-1] == raw_id[:, 1:])
++            # 竖直相邻 (y, x) - (y+1, x)
++            m_y = valid_m[:-1, :] & valid_m[1:, :] & planar_region[:-1, :] & planar_region[1:, :] & (raw_id[:-1, :] == raw_id[1:, :])
++            acc = zero
++            if m_x.any():
++                img_dx = (gt_image[:, :, :-1] - gt_image[:, :, 1:]).abs().mean(dim=0).detach()
++                wx = torch.exp(-beta * img_dx)
++                gl_x = glass_mask[:, :-1] | glass_mask[:, 1:]
++                wx = torch.where(gl_x, wx * float(glass_prior_boost), wx) * m_x.float()
++                diff_x = (unit_n[:, :, :-1] - unit_n[:, :, 1:]).abs().sum(dim=0)
++                acc = acc + (diff_x * wx).sum() / wx.sum().clamp(min=1.0)
++            if m_y.any():
++                img_dy = (gt_image[:, :-1, :] - gt_image[:, 1:, :]).abs().mean(dim=0).detach()
++                wy = torch.exp(-beta * img_dy)
++                gl_y = glass_mask[:-1, :] | glass_mask[1:, :]
++                wy = torch.where(gl_y, wy * float(glass_prior_boost), wy) * m_y.float()
++                diff_y = (unit_n[:, :-1, :] - unit_n[:, 1:, :]).abs().sum(dim=0)
++                acc = acc + (diff_y * wy).sum() / wy.sum().clamp(min=1.0)
++            return 0.5 * acc
++
++        tv_rn = _tv_term(n_unit, n_valid)
++        tv_dn = _tv_term(dn_unit, dn_valid) if dn_unit is not None else zero
++        tv_loss = float(normal_tv_weight) * (tv_rn + 0.5 * tv_dn)
++        total = total + tv_loss
++        stats["tv_n"] = float(tv_loss.detach().item())
++
++    return total, stats, dms
++
++
++def _selfcheck():
++    """合成数据自检：验证坐标变换、斜坡保护、梯度反传和零损失不动点。"""
++    import tempfile
++
++    device = "cuda" if torch.cuda.is_available() else "cpu"
++
++    class _DummyCam:
++        def __init__(self, R_w2c):
++            self.image_name = "view_0001"
++            W = torch.eye(4, dtype=torch.float32, device=device)
++            # PGSR 行向量约定：W[:3, :3] = R_w2c.T
++            W[:3, :3] = torch.tensor(R_w2c.T, dtype=torch.float32, device=device)
++            self.world_view_transform = W
++
++    # 随机正交旋转作为 R_geo（ENU = R_geo @ colmap）和相机外参 R_w2c
++    rng = np.random.default_rng(7)
++    R_geo, _ = np.linalg.qr(rng.normal(size=(3, 3)))
++    if np.linalg.det(R_geo) < 0:
++        R_geo[:, 0] *= -1
++    R_w2c, _ = np.linalg.qr(rng.normal(size=(3, 3)))
++    if np.linalg.det(R_w2c) < 0:
++        R_w2c[:, 0] *= -1
++
++    # 在 ENU 中构造：水平屋顶 (0,0,1)、竖直墙 (1,0,0)、45°斜坡 (0, 0.707, 0.707)
++    n_enu_roof = np.array([0.0, 0.0, 1.0])
++    n_enu_wall = np.array([1.0, 0.0, 0.0])
++    n_enu_slope = np.array([0.0, math.sqrt(0.5), math.sqrt(0.5)])
++    # 转到 COLMAP 世界系再转到相机系
++    to_cam = lambda v_enu: (R_w2c @ (R_geo.T @ v_enu)).astype(np.float32)
++
++    H, W = 16, 24
++    with tempfile.TemporaryDirectory() as td:
++        geo_p = os.path.join(td, "geo.json")
++        with open(geo_p, "w", encoding="utf-8") as fp:
++            json.dump({"scale": 30.0, "R": R_geo.tolist(), "t": [0, 0, 0]}, fp)
++        norm_dir = os.path.join(td, "normals")
++        dms_dir = os.path.join(td, "raw_masks")
++        os.makedirs(norm_dir)
++        os.makedirs(dms_dir)
++
++        prior_hwc = np.zeros((H, W, 3), dtype=np.float32)
++        prior_hwc[:, :8] = to_cam(n_enu_roof)
++        prior_hwc[:, 8:16] = to_cam(n_enu_wall)
++        prior_hwc[:, 16:] = to_cam(n_enu_slope)
++        u16 = np.rint(np.clip((prior_hwc + 1.0) * 0.5, 0.0, 1.0) * 65535.0).astype(np.uint16)
++        cv2.imwrite(os.path.join(norm_dir, "view_0001.png"), u16[:, :, ::-1])
++
++        dms_raw = np.full((H, W), 10, dtype=np.uint8)  # 10 = concrete
++        dms_raw[:, 16:] = 20  # 20 = glass
++        cv2.imwrite(os.path.join(dms_dir, "view_0001.png"), dms_raw)
++
++        provider = GeoPriorProvider(
++            normal_prior_dir=norm_dir,
++            dms_mask_dir=dms_dir,
++            geo_transform_path=geo_p,
++        )
++        # 在纯 CPU 环境下也能自检
++        if device == "cpu" and provider.up_world is not None:
++            provider.up_world = provider.up_world.cpu()
++
++        cam = _DummyCam(R_w2c)
++        gt_img = torch.full((3, H, W), 0.5, device=device)
++        img_w = torch.ones((H, W), device=device)
++
++        # 精确对齐时，单目与重力损失应接近 0（斜坡在 45° 不受重力惩罚）
++        exact_n = torch.tensor(prior_hwc.transpose(2, 0, 1), device=device, requires_grad=True)
++        loss_exact, stats_exact, dms_out = compute_geo_prior_losses(
++            exact_n, exact_n, gt_img, img_w, cam, provider,
++            mono_normal_weight=0.04, gravity_ortho_weight=0.03, gravity_angle_thresh=15.0, normal_tv_weight=0.0,
++        )
++        assert stats_exact["mono_n"] < 1e-4, f"精确对齐时单目损失偏大：{stats_exact}"
++        assert stats_exact["grav"] < 1e-4, f"精确对齐/斜坡时重力损失偏大：{stats_exact}"
++        assert dms_out is not None and int(dms_out["glass"].sum().item()) == H * 8
++
++        # 扰动法向后验证梯度可正常反传并降低损失
++        noisy_n = (exact_n.detach() + 0.15 * torch.randn_like(exact_n)).requires_grad_(True)
++        loss_noisy, stats_noisy, _ = compute_geo_prior_losses(
++            noisy_n, noisy_n, gt_img, img_w, cam, provider,
++            mono_normal_weight=0.04, gravity_ortho_weight=0.03, gravity_angle_thresh=15.0, normal_tv_weight=0.02,
++        )
++        assert float(loss_noisy.item()) > 1e-3, stats_noisy
++        loss_noisy.backward()
++        assert noisy_n.grad is not None and torch.isfinite(noisy_n.grad).all()
++        assert float(noisy_n.grad.abs().sum().item()) > 0.0
++
++    print(f"geo_priors selfcheck OK (device={device}, exact={stats_exact}, noisy={stats_noisy})")
++
++
++if __name__ == "__main__":
++    import sys
++    if "--selfcheck" in sys.argv:
++        _selfcheck()
