@@ -178,7 +178,8 @@ python scripts\export_textured_ue.py --mesh outputs\%SCENE%_pgsr_hq\mesh\tsdf_fu
 
 | 路径 | 内容 |
 |---|---|
-| `scripts/` | 全部管线脚本（见下表） |
+| `scripts/` | 基础重建、网格处理、材质识别与导出脚本（见下表） |
+| [`reconstruction/`](reconstruction/README.md) | DJI_01 多视图结构化重建，按单栋建筑、校园融合、楼群精细重建分阶段运行 |
 | `configs/` | `classes.txt` 材质类别、`radio_params.yaml` P.2040 电磁参数表 |
 | `ue/` | UE C++ 射线追踪器 `RFRayTracer.{h,cpp}`（拷进 UE 工程的 `Source/`，不在此编译） |
 | `data/` `outputs/` `experiments/` `docs/` | 场景输入/输出、实验归档、报告（不入库，运行时生成） |

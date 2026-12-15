@@ -1,0 +1,11 @@
+# DJI_01 reconstruction, Python 3.10. Install PyTorch for your device before this file.
+numpy>=2.0
+scipy>=1.15
+opencv-python>=4.10
+Pillow>=10
+open3d>=0.19
+rapidocr_onnxruntime==1.4.4
+onnxruntime>=1.21
+torch>=2.8
+torchvision>=0.23
+transformers>=5.17,<6
